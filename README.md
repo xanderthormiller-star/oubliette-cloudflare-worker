@@ -71,7 +71,8 @@ node --check worker.js && node --test
 
 ## How to View Your Live GUI Dashboard
 
-1. **Oubliette Command Center (Hosted Kill Zone Telemetry):** Open `https://sandbox.getoubliette.com/dashboard?tenant=<YOUR_SISU_TENANT_KEY>` in your browser to view real-time KPIs (`SSE LIVE`), trapped Layer 3 sessions, hop-by-hop scraper timelines, `/robots.txt` honeypot hits, and compute-sink attrition (ms) for your tenant.
+1. **Oubliette Command Center (Hosted Kill Zone Telemetry):** Open `https://sandbox.getoubliette.com/dashboard?tenant=<YOUR_SISU_TENANT_KEY>` in your browser to view real-time KPIs (`SSE LIVE`), track your **Hits Left** in real time against your Oubliette Developer (Free) tier quota (**50,000 (`50k`) hits/month**), and inspect trapped Layer 3 sessions, hop-by-hop scraper timelines, `/robots.txt` honeypot hits, and compute-sink attrition (ms) for your tenant.
+   > **Note:** Oubliette's free Developer tier provides **50,000 hits/month** of hosted Kill Zone telemetry and shunting (distinct from Cloudflare Workers' own Free Plan platform limit of 100,000 requests/day).
 2. **Cloudflare Native Edge Logs & Metrics:** Open **Cloudflare Dashboard -> Workers & Pages -> `oubliette-edge-shunt` -> Logs / Metrics** to inspect real-time Worker invocations and CPU execution time.
 3. **Local Testing:** If running locally (`http://localhost:8000`), open `http://localhost:8000/dashboard`.
 
