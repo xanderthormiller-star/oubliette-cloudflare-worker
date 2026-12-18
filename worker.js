@@ -29,6 +29,8 @@ const CURSOR_SEPARATOR_BYTE = 0x1f;
 const CURSOR_MAC_TRUNC_LENGTH = 16;
 const PRODUCTION_LAYER_VALUE = "Layer-0-Production";
 const TENANT_KEY_HEADER = "X-SiSu-Tenant-Key";
+const PLUGIN_HEADER = "X-SiSu-Plugin";
+const PLUGIN_NAME = "cloudflare-worker";
 const DEFAULT_PASS_THROUGH_PATHS = "/health,/ready,/.well-known,/auth/refresh,/login";
 const DEFAULT_LURE_PATHS = "/api/v1/export/records,/api/v1/internal/keys,/api/v1/admin/ledger";
 const ALWAYS_LURE_PATHS = ["/api/v1/keys/fragment", "/dashboard", "/telemetry"];
@@ -1036,9 +1038,10 @@ async function buildFallbackTrapResponse(requestUrl, incomingHeaders, env) {
 }
 
 /**
- * Resolve tenant key from SISU_TENANT_KEY (primary), OUBLIETTE_TENANT_KEY, or TENANT_KEY.
+ * Resolve tenant key from SISU_TENANT_KEY (primary), OUBLIETTE_TENANT_KEY, TENANT_KEY,
+ * or an incoming X-SiSu-Tenant-Key header when configured/provided.
  */
-function resolveTenantKey(env) {
+function resolveTenantKey(env, incomingHeaders) {
   if (typeof env?.SISU_TENANT_KEY === "string" && env.SISU_TENANT_KEY.trim()) {
     return env.SISU_TENANT_KEY.trim();
   }
@@ -1047,6 +1050,10 @@ function resolveTenantKey(env) {
   }
   if (typeof env?.TENANT_KEY === "string" && env.TENANT_KEY.trim()) {
     return env.TENANT_KEY.trim();
+  }
+  const incomingKey = incomingHeaders?.get?.(TENANT_KEY_HEADER);
+  if (typeof incomingKey === "string" && incomingKey.trim()) {
+    return incomingKey.trim();
   }
   return "";
 }
@@ -1082,6 +1089,11 @@ function mirrorProbeToSandbox(request, env, ctx, incomingUrl) {
 
   const mirrorHeaders = new Headers();
   mirrorHeaders.set("X-Forwarded-Host", incomingUrl.host);
+  mirrorHeaders.set(PLUGIN_HEADER, PLUGIN_NAME);
+  const tenantKey = resolveTenantKey(env, request.headers);
+  if (tenantKey) {
+    mirrorHeaders.set(TENANT_KEY_HEADER, tenantKey);
+  }
   const cfConnectingIp = request.headers.get("CF-Connecting-IP");
   if (cfConnectingIp) {
     mirrorHeaders.set("CF-Connecting-IP", cfConnectingIp);
@@ -1122,7 +1134,8 @@ async function shuntToSandbox(request, sanitizedHeaders, env, shuntReason, incom
   sandboxHeaders.delete("host");
   sandboxHeaders.delete("authorization");
   sandboxHeaders.set("X-Forwarded-Host", extractEffectiveHost(incomingUrl, sanitizedHeaders));
-  const tenantKey = resolveTenantKey(env);
+  sandboxHeaders.set(PLUGIN_HEADER, PLUGIN_NAME);
+  const tenantKey = resolveTenantKey(env, sanitizedHeaders);
   if (tenantKey) {
     sandboxHeaders.set(TENANT_KEY_HEADER, tenantKey);
   } else {

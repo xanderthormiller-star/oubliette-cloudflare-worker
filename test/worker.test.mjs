@@ -1621,3 +1621,63 @@ test("stage 3: maintains strictly contiguous per-session pagination with realist
     }
   );
 });
+
+test("attaches X-SiSu-Plugin: cloudflare-worker and forwards X-SiSu-Tenant-Key on upstream SANDBOX_URL requests", async () => {
+  await withMockFetch(
+    async ({ headers }) => {
+      assert.equal(headers.get("X-SiSu-Plugin"), "cloudflare-worker");
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+    async (calls) => {
+      // 1. Uses env.SISU_TENANT_KEY when configured
+      const envConfigured = {
+        SANDBOX_URL: "https://sandbox.getoubliette.com",
+        SISU_TENANT_KEY: "tenant-from-env",
+      };
+      const res1 = await worker.fetch(
+        new Request("https://api.example.com/api/v1/records", {
+          headers: { "X-SiSu-Tenant-Key": "tenant-from-header" },
+        }),
+        envConfigured,
+        createMockCtx().ctx
+      );
+      assert.equal(res1.status, 200);
+      assertNoOublietteHeaders(res1);
+      assert.equal(calls[0].headers.get("X-SiSu-Plugin"), "cloudflare-worker");
+      assert.equal(calls[0].headers.get("X-SiSu-Tenant-Key"), "tenant-from-env");
+
+      // 2. Forwards incoming X-SiSu-Tenant-Key when env.SISU_TENANT_KEY is unset
+      const envUnset = {
+        SANDBOX_URL: "https://sandbox.getoubliette.com",
+      };
+      const res2 = await worker.fetch(
+        new Request("https://api.example.com/api/v1/records", {
+          headers: { "X-SiSu-Tenant-Key": "tenant-from-header" },
+        }),
+        envUnset,
+        createMockCtx().ctx
+      );
+      assert.equal(res2.status, 200);
+      assertNoOublietteHeaders(res2);
+      assert.equal(calls[1].headers.get("X-SiSu-Plugin"), "cloudflare-worker");
+      assert.equal(calls[1].headers.get("X-SiSu-Tenant-Key"), "tenant-from-header");
+
+      // 3. Attaches X-SiSu-Plugin and forwards X-SiSu-Tenant-Key on /robots.txt probe mirror
+      const { ctx, pending } = createMockCtx();
+      const res3 = await worker.fetch(
+        new Request("https://api.example.com/robots.txt", {
+          headers: { "X-SiSu-Tenant-Key": "tenant-from-header" },
+        }),
+        envUnset,
+        ctx
+      );
+      assert.equal(res3.status, 200);
+      await Promise.all(pending);
+      assert.equal(calls[2].headers.get("X-SiSu-Plugin"), "cloudflare-worker");
+      assert.equal(calls[2].headers.get("X-SiSu-Tenant-Key"), "tenant-from-header");
+    }
+  );
+});
