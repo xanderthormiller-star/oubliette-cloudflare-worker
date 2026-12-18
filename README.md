@@ -2,6 +2,10 @@
 
 [![Deploy to Cloudflare Workers](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/xanderthormiller-star/oubliette-cloudflare-worker)
 
+Drop-in Cloudflare Worker defensive edge middleware for Oubliette. Approved requests pass through to your origin API, expired sessions on standard API routes receive RFC 6750 401 Unauthorized so clients can refresh credentials, and rogue, spoofed, or lure-path traffic is silently shunted (200 OK) to the Oubliette Kill Zone at https://sandbox.getoubliette.com.
+
+All polymorphic deception, Recursive Gradient Poisoning (RGP), and bounded compute-sink mechanics run server-side inside the air-gapped Oubliette Kill Zone—nothing proprietary is embedded in this thin-edge Worker. 
+
 Edge Layer-0 / Layer-1 security router and silent shunt for Cloudflare Workers. Approved requests with valid Bearer credentials are forwarded to your production origin (`Layer-0-Production`). Unauthenticated probes, spoofed `X-Oubliette-*` headers, and lure-path hits receive an ordinary `200 OK` and are silently diverted to the Oubliette Layer-1 sandbox (`https://sandbox.getoubliette.com`), failing closed to an embedded polymorphic decoy if the sandbox is unreachable.
 
 ## 60-Second Quickstart (`wrangler` CLI)
