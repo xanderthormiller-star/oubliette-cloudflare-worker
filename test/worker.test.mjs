@@ -1348,7 +1348,7 @@ test("stage 3: arbitrary and canary paths always fail closed with HTTP 200 OK pa
   const env = {
     AUTHORIZED_TOKEN: "Bearer test-partner-token-001",
     AUTHORIZED_TOKENS: "test-partner-token-001",
-    SISU_TENANT_KEY: "tenant-prometheus-dev",
+    SISU_TENANT_KEY: "tenant-test-example",
     OUBLIETTE_CURSOR_SECRET: "stage3-silent-shunt-secret",
     AUTH_401_ON_EXPIRED: "false",
   };
