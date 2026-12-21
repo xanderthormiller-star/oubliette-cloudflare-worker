@@ -8,6 +8,19 @@ All polymorphic deception, Recursive Gradient Poisoning (RGP), and bounded compu
 
 Edge Layer-0 / Layer-1 security router and silent shunt for Cloudflare Workers. Approved requests with valid Bearer credentials are forwarded to your production origin (`Layer-0-Production`). Unauthenticated probes, spoofed `X-Oubliette-*` headers, and lure-path hits receive an ordinary `200 OK` and are silently diverted to the Oubliette Layer-1 sandbox (`https://sandbox.getoubliette.com`), failing closed to an embedded polymorphic decoy if the sandbox is unreachable.
 
+## Zero-Config Quickstart (Deploy & Go)
+
+Deploy immediately without configuring any secrets first. When `SISU_TENANT_KEY`, `OUBLIETTE_CURSOR_SECRET`, and `AUTHORIZED_TOKENS` are blank or unset, `worker.js` deterministically derives isolate-stable keys from the request hostname:
+
+- `SISU_TENANT_KEY` -> `sisu_<sha256("sisu-tenant:" + hostname).slice(0, 16)>`
+- `OUBLIETTE_CURSOR_SECRET` -> `sha256("oubliette-cursor:" + tenantKey)`
+- `AUTHORIZED_TOKENS` -> `tok_auto_<sha256("oubliette-auth:" + tenantKey + ":" + hostname).slice(0, 24)>`
+
+On the first request to each hostname, the Worker emits a structured `oubliette_auto_keys_active` JSON log entry containing `sisu_tenant_key`, `authorized_token_preview`, and your `dashboard_url`.
+
+- **Find your `dashboard_url`:** Open **Cloudflare Dashboard -> Workers & Pages -> `oubliette-edge-shunt` -> Observability / Logs** and copy the `dashboard_url` (`https://sandbox.getoubliette.com/dashboard?tenant=sisu_...`) from the `oubliette_auto_keys_active` log line.
+- **Production warning:** Hostname-derived bootstrap tokens are intended for instant onboarding and evaluation only. Set private `AUTHORIZED_TOKENS` via `npx wrangler secret put AUTHORIZED_TOKENS` before protecting sensitive production APIs.
+
 ## 60-Second Quickstart (`wrangler` CLI)
 
 ```bash

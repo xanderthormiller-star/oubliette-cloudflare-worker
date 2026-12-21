@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import nodeCrypto from "node:crypto";
-import worker from "../worker.js";
+import worker, { resolveOublietteKeys } from "../worker.js";
 
 // Polyfill Cloudflare Workers' crypto.subtle.timingSafeEqual on Node.js
 if (typeof globalThis.crypto?.subtle?.timingSafeEqual !== "function") {
@@ -1680,4 +1680,135 @@ test("attaches X-SiSu-Plugin: cloudflare-worker and forwards X-SiSu-Tenant-Key o
       assert.equal(calls[2].headers.get("X-SiSu-Tenant-Key"), "tenant-from-header");
     }
   );
+});
+
+async function expectedSha256Hex(input) {
+  const digest = await globalThis.crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(input)
+  );
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+test("zero-config: deterministic key derivation when all 3 env vars are blank", async () => {
+  const host = "zero-config-a.example.com";
+  const keys = await resolveOublietteKeys(
+    { SISU_TENANT_KEY: "", OUBLIETTE_CURSOR_SECRET: "   ", AUTHORIZED_TOKENS: "" },
+    `https://${host}/api/v1/records`
+  );
+
+  const expectedTenant = `sisu_${(await expectedSha256Hex(`sisu-tenant:${host}`)).slice(0, 16)}`;
+  const expectedCursor = await expectedSha256Hex(`oubliette-cursor:${expectedTenant}`);
+  const expectedToken = `tok_auto_${(
+    await expectedSha256Hex(`oubliette-auth:${expectedTenant}:${host}`)
+  ).slice(0, 24)}`;
+
+  assert.equal(keys.tenantWasAuto, true);
+  assert.equal(keys.tokenWasAuto, true);
+  assert.equal(keys.tenantKey, expectedTenant);
+  assert.equal(keys.cursorSecret, expectedCursor);
+  assert.deepEqual(keys.authorizedTokens, [expectedToken]);
+});
+
+test("zero-config: identical keys across repeated calls for the same hostname", async () => {
+  const first = await resolveOublietteKeys({}, "https://Repeat-Host.Example.COM./v1/items");
+  const second = await resolveOublietteKeys(
+    { SISU_TENANT_KEY: " ", AUTHORIZED_TOKENS: "" },
+    "https://repeat-host.example.com/v2/other"
+  );
+  const differentHost = await resolveOublietteKeys({}, "https://other-host.example.com/v1/items");
+
+  assert.equal(first.tenantKey, second.tenantKey);
+  assert.equal(first.cursorSecret, second.cursorSecret);
+  assert.deepEqual(first.authorizedTokens, second.authorizedTokens);
+  assert.notEqual(first.tenantKey, differentHost.tenantKey);
+  assert.notEqual(first.cursorSecret, differentHost.cursorSecret);
+  assert.notDeepEqual(first.authorizedTokens, differentHost.authorizedTokens);
+});
+
+test("zero-config: explicit secrets override auto-derivation", async () => {
+  const keys = await resolveOublietteKeys(
+    {
+      SISU_TENANT_KEY: "tenant-explicit-prod",
+      OUBLIETTE_CURSOR_SECRET: "cursor-explicit-secret",
+      AUTHORIZED_TOKENS: "tok_live_one, Bearer tok_live_two , ",
+    },
+    "https://explicit-override.example.com/api/v1/orders"
+  );
+
+  assert.equal(keys.tenantWasAuto, false);
+  assert.equal(keys.tokenWasAuto, false);
+  assert.equal(keys.tenantKey, "tenant-explicit-prod");
+  assert.equal(keys.cursorSecret, "cursor-explicit-secret");
+  assert.deepEqual(keys.authorizedTokens, ["tok_live_one", "tok_live_two"]);
+});
+
+test("zero-config: unauthenticated request still shunts with 200 OK and zero X-Oubliette-* headers", async () => {
+  await withMockFetch(
+    async ({ headers }) => {
+      return new Response(JSON.stringify({ ok: true, source: "sandbox" }), {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json",
+          "X-Oubliette-Internal": "strip-me",
+        },
+      });
+    },
+    async (calls) => {
+      const host = "zero-config-shunt.example.com";
+      const expectedTenant = `sisu_${(await expectedSha256Hex(`sisu-tenant:${host}`)).slice(0, 16)}`;
+
+      const res = await worker.fetch(
+        new Request(`https://${host}/api/v1/records`),
+        {},
+        createMockCtx().ctx
+      );
+
+      assert.equal(res.status, 200);
+      assertNoOublietteHeaders(res);
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].headers.get("X-SiSu-Plugin"), "cloudflare-worker");
+      assert.equal(calls[0].headers.get("X-SiSu-Tenant-Key"), expectedTenant);
+    }
+  );
+});
+
+test("zero-config: auto-derived token logs once per hostname", async () => {
+  const loggedLines = [];
+  const originalLog = console.log;
+  console.log = (...args) => {
+    loggedLines.push(args.join(" "));
+  };
+
+  try {
+    const hostA = "log-once-alpha.example.com";
+    const hostB = "log-once-beta.example.com";
+
+    await resolveOublietteKeys({}, `https://${hostA}/api/v1/one`);
+    await resolveOublietteKeys({}, `https://${hostA}/api/v1/two`);
+    await resolveOublietteKeys({}, `https://${hostB}/api/v1/one`);
+
+    const autoLogs = loggedLines
+      .map((line) => {
+        try {
+          return JSON.parse(line);
+        } catch {
+          return null;
+        }
+      })
+      .filter((entry) => entry && entry.event === "oubliette_auto_keys_active");
+
+    assert.equal(autoLogs.length, 2);
+    assert.equal(autoLogs[0].mode, "zero-config-bootstrap");
+    assert.match(autoLogs[0].sisu_tenant_key, /^sisu_[0-9a-f]{16}$/);
+    assert.match(autoLogs[0].authorized_token_preview, /^tok_auto_[0-9a-f]{3}\.\.\.$/);
+    assert.equal(
+      autoLogs[0].dashboard_url,
+      `https://sandbox.getoubliette.com/dashboard?tenant=${autoLogs[0].sisu_tenant_key}`
+    );
+    assert.match(autoLogs[0].warning, /Set private AUTHORIZED_TOKENS/);
+    assert.notEqual(autoLogs[0].sisu_tenant_key, autoLogs[1].sisu_tenant_key);
+  } finally {
+    console.log = originalLog;
+  }
 });

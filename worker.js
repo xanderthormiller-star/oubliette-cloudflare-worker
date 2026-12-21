@@ -29,6 +29,8 @@ const CURSOR_SEPARATOR_BYTE = 0x1f;
 const CURSOR_MAC_TRUNC_LENGTH = 16;
 const PRODUCTION_LAYER_VALUE = "Layer-0-Production";
 const TENANT_KEY_HEADER = "X-SiSu-Tenant-Key";
+const TENANT_KEY_AUTO_SYMBOL = Symbol("oublietteAutoTenantKey");
+const _loggedAutoHosts = new Set();
 const PLUGIN_HEADER = "X-SiSu-Plugin";
 const PLUGIN_NAME = "cloudflare-worker";
 const DEFAULT_PASS_THROUGH_PATHS = "/health,/ready,/.well-known,/auth/refresh,/login";
@@ -1037,11 +1039,91 @@ async function buildFallbackTrapResponse(requestUrl, incomingHeaders, env) {
   });
 }
 
+async function sha256Hex(input) {
+  const digest = await crypto.subtle.digest("SHA-256", TEXT_ENCODER.encode(String(input ?? "")));
+  return bytesToHex(new Uint8Array(digest));
+}
+
+/**
+ * Resolve zero-config deterministic Oubliette keys from env or hostname seed.
+ * Logs bootstrap telemetry once per isolate per hostname when auto-derived keys are active.
+ */
+export async function resolveOublietteKeys(env, requestUrl) {
+  let hostSeed = "localhost";
+  try {
+    hostSeed = new URL(requestUrl).hostname.toLowerCase().replace(/\.$/, "") || "localhost";
+  } catch {
+    hostSeed = "localhost";
+  }
+
+  const explicitTenantKey =
+    (typeof env?.SISU_TENANT_KEY === "string" && env.SISU_TENANT_KEY.trim()) ||
+    (typeof env?.OUBLIETTE_TENANT_KEY === "string" && env.OUBLIETTE_TENANT_KEY.trim()) ||
+    (typeof env?.TENANT_KEY === "string" && env.TENANT_KEY.trim()) ||
+    "";
+  const tenantWasAuto = !explicitTenantKey;
+  const tenantKey = tenantWasAuto
+    ? `sisu_${(await sha256Hex("sisu-tenant:" + hostSeed)).slice(0, 16)}`
+    : explicitTenantKey;
+
+  const explicitCursorSecret =
+    typeof env?.OUBLIETTE_CURSOR_SECRET === "string" ? env.OUBLIETTE_CURSOR_SECRET.trim() : "";
+  const cursorSecret =
+    explicitCursorSecret || (await sha256Hex("oubliette-cursor:" + tenantKey));
+
+  const configuredTokenSources = [
+    env?.AUTHORIZED_TOKENS,
+    env?.AUTHORIZED_TOKEN,
+    env?.OUBLIETTE_BEARER_TOKEN,
+  ]
+    .filter((value) => typeof value === "string" && value.trim().length > 0)
+    .map((value) => value.trim());
+  const tokenWasAuto = configuredTokenSources.length === 0;
+  const rawTokens = tokenWasAuto
+    ? `tok_auto_${(await sha256Hex("oubliette-auth:" + tenantKey + ":" + hostSeed)).slice(0, 24)}`
+    : configuredTokenSources.join(",");
+
+  const authorizedTokens = [];
+  for (const part of rawTokens.split(",")) {
+    addNormalizedToken(authorizedTokens, part);
+  }
+
+  if ((tenantWasAuto || tokenWasAuto) && !_loggedAutoHosts.has(hostSeed)) {
+    _loggedAutoHosts.add(hostSeed);
+    console.log(
+      JSON.stringify({
+        event: "oubliette_auto_keys_active",
+        mode: "zero-config-bootstrap",
+        sisu_tenant_key: tenantKey,
+        authorized_token_preview: tokenWasAuto ? `${rawTokens.slice(0, 12)}...` : "configured",
+        dashboard_url: `https://sandbox.getoubliette.com/dashboard?tenant=${tenantKey}`,
+        warning:
+          "Hostname-derived bootstrap token is active. Set private AUTHORIZED_TOKENS before protecting sensitive production APIs.",
+      })
+    );
+  }
+
+  return {
+    hostSeed,
+    tenantKey,
+    cursorSecret,
+    authorizedTokens,
+    tenantWasAuto,
+    tokenWasAuto,
+  };
+}
+
 /**
  * Resolve tenant key from SISU_TENANT_KEY (primary), OUBLIETTE_TENANT_KEY, TENANT_KEY,
  * or an incoming X-SiSu-Tenant-Key header when configured/provided.
  */
 function resolveTenantKey(env, incomingHeaders) {
+  if (env?.[TENANT_KEY_AUTO_SYMBOL]) {
+    const incomingKey = incomingHeaders?.get?.(TENANT_KEY_HEADER);
+    if (typeof incomingKey === "string" && incomingKey.trim()) {
+      return incomingKey.trim();
+    }
+  }
   if (typeof env?.SISU_TENANT_KEY === "string" && env.SISU_TENANT_KEY.trim()) {
     return env.SISU_TENANT_KEY.trim();
   }
@@ -1295,13 +1377,21 @@ async function forwardToLayer0(
 const handleRequest = withOublietteHeaderStripping(
   async (request, env, ctx, { sanitizedHeaders, spoofedHeaderDetected }) => {
     const incomingUrl = new URL(request.url);
+    const resolvedKeys = await resolveOublietteKeys(env, request.url);
+    const effectiveEnv = {
+      ...(env || {}),
+      SISU_TENANT_KEY: resolvedKeys.tenantKey,
+      OUBLIETTE_CURSOR_SECRET: resolvedKeys.cursorSecret,
+      AUTHORIZED_TOKENS: resolvedKeys.authorizedTokens.join(","),
+      [TENANT_KEY_AUTO_SYMBOL]: resolvedKeys.tenantWasAuto,
+    };
 
     // 0. Public crawler / directory endpoints (/robots.txt and /lure) — 200 OK, zero X-Oubliette-* headers
     if (
       (request.method === "GET" || request.method === "HEAD") &&
       incomingUrl.pathname === "/robots.txt"
     ) {
-      mirrorProbeToSandbox(request, env, ctx, incomingUrl);
+      mirrorProbeToSandbox(request, effectiveEnv, ctx, incomingUrl);
       return new Response(request.method === "HEAD" ? null : ROBOTS_TXT_BODY, {
         status: 200,
         headers: {
@@ -1315,7 +1405,7 @@ const handleRequest = withOublietteHeaderStripping(
       (request.method === "GET" || request.method === "HEAD") &&
       incomingUrl.pathname === "/lure"
     ) {
-      mirrorProbeToSandbox(request, env, ctx, incomingUrl);
+      mirrorProbeToSandbox(request, effectiveEnv, ctx, incomingUrl);
       return new Response(request.method === "HEAD" ? null : LURE_HTML_BODY, {
         status: 200,
         headers: {
@@ -1327,34 +1417,48 @@ const handleRequest = withOublietteHeaderStripping(
 
     // 1. Untrusted Header Sanitization already enforced on ingress by middleware
     if (spoofedHeaderDetected) {
-      return shuntToSandbox(request, sanitizedHeaders, env, "spoofed_oubliette_header", incomingUrl);
+      return shuntToSandbox(
+        request,
+        sanitizedHeaders,
+        effectiveEnv,
+        "spoofed_oubliette_header",
+        incomingUrl
+      );
     }
 
     // 2. Pass-through health, discovery, and auth-bootstrap routes go straight to Layer 0
-    const passThroughPaths = resolvePassThroughPaths(env);
+    const passThroughPaths = resolvePassThroughPaths(effectiveEnv);
     if (matchesPathList(incomingUrl.pathname, passThroughPaths)) {
-      return forwardToLayer0(request, sanitizedHeaders, env, incomingUrl, { isPassThrough: true });
+      return forwardToLayer0(request, sanitizedHeaders, effectiveEnv, incomingUrl, {
+        isPassThrough: true,
+      });
     }
 
     // 3. Classify route and check Authorization header
-    const lurePaths = resolveLurePaths(env);
-    const auth401Paths = resolveAuth401Paths(env);
+    const lurePaths = resolveLurePaths(effectiveEnv);
+    const auth401Paths = resolveAuth401Paths(effectiveEnv);
     const isLurePath = matchesPathList(incomingUrl.pathname, lurePaths);
     const isAuth401Path = matchesPathList(incomingUrl.pathname, auth401Paths);
-    const auth401OnExpired = isAuth401OnExpiredEnabled(env);
+    const auth401OnExpired = isAuth401OnExpiredEnabled(effectiveEnv);
 
     const authHeader = sanitizedHeaders.get("Authorization");
     if (!authHeader || !authHeader.trim()) {
       if (isAuth401Path && !isLurePath) {
         return buildUnauthorizedResponse();
       }
-      return shuntToSandbox(request, sanitizedHeaders, env, "missing_authorization", incomingUrl);
+      return shuntToSandbox(
+        request,
+        sanitizedHeaders,
+        effectiveEnv,
+        "missing_authorization",
+        incomingUrl
+      );
     }
 
     const providedToken = extractBearerToken(authHeader);
     let isAuthorized = false;
     if (providedToken) {
-      const expectedTokens = resolveExpectedTokens(env);
+      const expectedTokens = resolveExpectedTokens(effectiveEnv);
       for (const expectedToken of expectedTokens) {
         if (await constantTimeSecretEquals(providedToken, expectedToken)) {
           isAuthorized = true;
@@ -1363,17 +1467,19 @@ const handleRequest = withOublietteHeaderStripping(
     }
 
     if (isAuthorized) {
-      return forwardToLayer0(request, sanitizedHeaders, env, incomingUrl, { isPassThrough: false });
+      return forwardToLayer0(request, sanitizedHeaders, effectiveEnv, incomingUrl, {
+        isPassThrough: false,
+      });
     }
 
     const failureReason = providedToken ? "invalid_bearer_token" : "malformed_authorization";
     if (isLurePath) {
-      return shuntToSandbox(request, sanitizedHeaders, env, failureReason, incomingUrl);
+      return shuntToSandbox(request, sanitizedHeaders, effectiveEnv, failureReason, incomingUrl);
     }
     if (auth401OnExpired || isAuth401Path) {
       return buildUnauthorizedResponse();
     }
-    return shuntToSandbox(request, sanitizedHeaders, env, failureReason, incomingUrl);
+    return shuntToSandbox(request, sanitizedHeaders, effectiveEnv, failureReason, incomingUrl);
   }
 );
 
