@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
- * Oubliette v1.6.0 — Zero-Dependency Provenance Canary Verifier
+ * Oubliette v1.7.0 — Zero-Dependency Provenance Canary Verifier
  *
- * Verifies edge-embedded provenance identifiers (`acct_ref` / `trace_code`)
+ * Verifies edge-embedded provenance identifiers (`reference_id`, `external_ref`, `acct_ref`, `trace_code`)
  * in captured JSON responses, logs, or RAG/training corpus excerpts.
  *
  * Usage:
@@ -16,7 +16,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const CANARY_DOMAIN_PREFIX = "oubliette-canary-v1:";
-const ACCT_REF_RE = /\bref_([0-9a-f]{10,12})\b/gi;
+const ACCT_REF_RE = /\b(?:ref|ext)_([0-9a-f]{10,12})\b/gi;
 const TRACE_CODE_RE = /\bTC-([0-9a-f]{4})-([0-9a-f]{6,8})\b/gi;
 const ANCHOR_ID_RE = /\b(?:req|cor|trc)_[0-9a-f]{16}\b/gi;
 const ISO_TS_RE = /\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\b/g;
@@ -65,27 +65,40 @@ function collectObjectMatches(node, canaryKeys, tenantId, matches, seen) {
   }
 
   const anchors = [];
-  for (const key of ["request_id", "correlation_id", "trace_id", "generated_at", "timestamp", "captured_at"]) {
+  for (const key of [
+    "request_id",
+    "correlation_id",
+    "trace_id",
+    "generated_at",
+    "request_timestamp",
+    "timestamp",
+    "captured_at",
+    "checked_at",
+    "completed_at",
+    "created_at",
+  ]) {
     if (typeof node[key] === "string" && node[key].trim()) {
       anchors.push(node[key].trim());
     }
   }
 
-  if (typeof node.acct_ref === "string") {
-    const m = /^ref_([0-9a-f]{10,12})$/i.exec(node.acct_ref.trim());
-    if (m) {
-      for (const anchor of anchors) {
-        const hit = verifyCandidate({
-          canaryKeys,
-          tenantId,
-          anchor,
-          kind: "acct_ref",
-          value: node.acct_ref.trim(),
-          hexPart: m[1],
-        });
-        if (hit && !seen.has(`${hit.kind}:${hit.id}:${hit.anchor}`)) {
-          seen.add(`${hit.kind}:${hit.id}:${hit.anchor}`);
-          matches.push(hit);
+  for (const refKey of ["acct_ref", "reference_id", "external_ref"]) {
+    if (typeof node[refKey] === "string") {
+      const m = /^(?:ref|ext)_([0-9a-f]{10,12})$/i.exec(node[refKey].trim());
+      if (m) {
+        for (const anchor of anchors) {
+          const hit = verifyCandidate({
+            canaryKeys,
+            tenantId,
+            anchor,
+            kind: refKey,
+            value: node[refKey].trim(),
+            hexPart: m[1],
+          });
+          if (hit && !seen.has(`${hit.kind}:${hit.id}:${hit.anchor}`)) {
+            seen.add(`${hit.kind}:${hit.id}:${hit.anchor}`);
+            matches.push(hit);
+          }
         }
       }
     }
@@ -165,18 +178,22 @@ export function verifyCanaryText(text, { secret = "", cursorSecret = "", tenantI
   if (!parsedAnyJson || matches.length === 0) {
     const anchors = [...new Set([...(raw.match(ANCHOR_ID_RE) || []), ...(raw.match(ISO_TS_RE) || [])])];
     for (const m of raw.matchAll(ACCT_REF_RE)) {
-      for (const anchor of anchors) {
-        const hit = verifyCandidate({
-          canaryKeys,
-          tenantId,
-          anchor,
-          kind: "acct_ref",
-          value: m[0],
-          hexPart: m[1],
-        });
-        if (hit && !seen.has(`${hit.kind}:${hit.id}:${hit.anchor}`)) {
-          seen.add(`${hit.kind}:${hit.id}:${hit.anchor}`);
-          matches.push(hit);
+      const isExt = m[0].toLowerCase().startsWith("ext_");
+      const candidateKinds = isExt ? ["external_ref"] : ["reference_id", "acct_ref"];
+      for (const kind of candidateKinds) {
+        for (const anchor of anchors) {
+          const hit = verifyCandidate({
+            canaryKeys,
+            tenantId,
+            anchor,
+            kind,
+            value: m[0],
+            hexPart: m[1],
+          });
+          if (hit && !seen.has(`${hit.kind}:${hit.id}:${hit.anchor}`)) {
+            seen.add(`${hit.kind}:${hit.id}:${hit.anchor}`);
+            matches.push(hit);
+          }
         }
       }
     }

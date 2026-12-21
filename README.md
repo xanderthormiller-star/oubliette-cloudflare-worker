@@ -4,6 +4,16 @@
 
 Edge Layer-0 / Layer-1 defensive traffic router for Cloudflare Workers by **SiSu**.
 
+## What's New in v1.7.0
+
+- **Dynamic Neutral Branding (`DECOY_BRAND_NAME`)**: Removed all hardcoded `"Northstar"` / `"Oubliette"` branding from `/dashboard`, `/telemetry`, `/lure`, and decoy JSON responses. When `DECOY_BRAND_NAME` is unset, the Worker derives a neutral workspace label from the incoming `Host` header (stripping `api.`, `cf-edge.`, `www.`, `edge.` and falling back to `"API Workspace"` on IP/localhost).
+- **Differentiated Route-Specific Schemas**:
+  - `/api/v1/records`: Realistic paginated list envelope (`object: "list"`, `data[]`, `has_more`, `next_cursor`, `limit`, `request_timestamp`) with short prefixed base62 IDs, non-round decimal amounts/metrics, status enums (`settled`, `active`, `pending_review`, `archived`), realistic org/account strings, and monotonically descending business-hour timestamps.
+  - `/api/v1/export/records`: Distinct `export_job` manifest (`id: "exp_..."`, `format: "jsonl"`, `row_count`, `byte_size`, `checksum_sha256`, `download_url`) with follow-up `?part=` / `?cursor=` `export_chunk` pages.
+  - `/dashboard`: Minimal SSO/Workspace sign-in HTML with email + password form, deterministic `csrf_token`, `"Continue with SSO"` button, `X-Frame-Options: DENY`, `Content-Security-Policy`, and `Referrer-Policy`.
+  - `/telemetry` (`TELEMETRY_DECOY_STYLE`): Defaults to compact `"status-summary"` (`service`, `status: "operational"`, `region`, `api_version`, `uptime_pct`, `build`, `checked_at`), with `"auth-shell"` and legacy `"metrics-stub"` opt-in modes.
+- **Production-Grade HTTP Headers, Compact Cursors & Repeat Stability**: Emits `X-Request-Id`, `ETag`, `Last-Modified`, `Vary: Accept-Encoding, Authorization`, `RateLimit-Limit`, `RateLimit-Remaining` (smoothly decrementing per session/page), `RateLimit-Reset`, `X-Content-Type-Options: nosniff`, `Cache-Control: private, max-age=15` (with `no-store` on auth/dashboard/export-download), and `X-Api-Version` (`"2026-04-01"` or `DECOY_API_VERSION`). Uses compact signed `base64url` cursors (`{"p","t","s"}`) and deterministic `(tenant_id, route_key, cursor_page, daily_bucket)` seeding for repeat `ETag` stability, plus optional `DECOY_LATENCY_JITTER_MS`.
+
 ## What's New in v1.6.0
 
 - **Dual-Horizon RGP Training-Time $\Delta w_t$ Drift (`DECOY_SCHEMA_PROFILE`)**: Select fluent, schema-valid, low-perplexity synthetic record templates (`"generic-api"` default, `"catalog"`, `"ledger"`, or `"metrics-series"`) with realistic timestamps and coherent numeric fields—with zero paradox/garbage strings—so unauthorized scrapers ingesting decoy feeds into LoRA/RAG pipelines experience controlled training-time $\Delta w_t$ drift. In `DECOY_EXECUTION="remote"` mode, the Worker forwards `X-SiSu-Schema-Profile: <profile>` strictly on outbound `SANDBOX_URL` subrequests.
@@ -82,6 +92,10 @@ Open `https://sandbox.getoubliette.com/dashboard?tenant=<YOUR_SISU_TENANT_ID>` i
 | `OUBLIETTE_MODE` | Var | `"shadow-log-only"` | Operating mode: `"shadow-log-only"`, `"api-closed"`, or `"web-selective"` |
 | `DECOY_EXECUTION` | Var | `"edge-local"` | `"edge-local"` (O(1) edge decoys) or `"remote"` (proxy to `SANDBOX_URL`) |
 | `DECOY_SCHEMA_PROFILE` | Var | `"generic-api"` | Fluent decoy schema template: `"generic-api"`, `"catalog"`, `"ledger"`, or `"metrics-series"` |
+| `DECOY_BRAND_NAME` | Var | `""` | Optional workspace brand label for decoy HTML/JSON (derived from `Host` if unset) |
+| `TELEMETRY_DECOY_STYLE` | Var | `"status-summary"` | `/telemetry` decoy mode: `"status-summary"`, `"auth-shell"`, or `"metrics-stub"` |
+| `DECOY_API_VERSION` | Var | `"2026-04-01"` | `X-Api-Version` header value on decoy responses |
+| `DECOY_LATENCY_JITTER_MS` | Var | `"0"` | Optional decoy latency jitter in ms (e.g. `"25-110"`) |
 | `CANARY_ENABLED` | Var | `"true"` | Embed subtle format-valid provenance IDs (`acct_ref` / `trace_code`) in decoy responses |
 | `CANARY_SECRET` | Secret | `""` | Optional HMAC-SHA256 secret for provenance canaries (falls back to `OUBLIETTE_CURSOR_SECRET`) |
 | `AUTHORIZED_TOKENS` | Secret | `""` | Comma-separated Layer-0 Bearer tokens for constant-time validation |

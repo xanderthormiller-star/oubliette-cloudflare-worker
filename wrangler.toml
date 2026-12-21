@@ -1,4 +1,4 @@
-# Oubliette Architecture — SiSu Cloudflare Worker Edge Shunt Configuration (v1.6.0)
+# Oubliette Architecture — SiSu Cloudflare Worker Edge Shunt Configuration (v1.7.0)
 # Production Deploy via Wrangler: `npx wrangler deploy`
 # Local Dev Deploy via Wrangler:  `npx wrangler deploy --env local`
 
@@ -20,14 +20,20 @@ enabled = true
 enabled = true
 
 [vars]
+# Layer-0 upstream origin URL (non-secret)
+ORIGIN_URL = "https://oubliette-mock-origin-cukroobbuq-uc.a.run.app"
 # Centralised SiSu Layer-1 Sandbox URL (for async signed telemetry and optional remote decoy mode)
 SANDBOX_URL = "https://sandbox.getoubliette.com"
 # Operating mode: "shadow-log-only" (safe default), "api-closed", or "web-selective"
-OUBLIETTE_MODE = "shadow-log-only"
+OUBLIETTE_MODE = "api-closed"
 # Decoy execution mode: "edge-local" (O(1) edge-local decoys, default) or "remote" (proxy to SANDBOX_URL)
 DECOY_EXECUTION = "edge-local"
 # Decoy schema profile: "generic-api" (default), "catalog", "ledger", or "metrics-series"
 DECOY_SCHEMA_PROFILE = "generic-api"
+# Telemetry decoy style: "status-summary" (default), "auth-shell", or "metrics-stub"
+TELEMETRY_DECOY_STYLE = "status-summary"
+# Optional decoy latency jitter in ms ("0" default, or e.g. "25-110")
+DECOY_LATENCY_JITTER_MS = "0"
 # Edge-local provenance canary hook ("true" by default)
 CANARY_ENABLED = "true"
 # Health, discovery, and auth-bootstrap routes passed straight to Layer 0 without trapping
@@ -51,6 +57,8 @@ SANDBOX_URL = "https://sandbox.getoubliette.com"
 OUBLIETTE_MODE = "shadow-log-only"
 DECOY_EXECUTION = "edge-local"
 DECOY_SCHEMA_PROFILE = "generic-api"
+TELEMETRY_DECOY_STYLE = "status-summary"
+DECOY_LATENCY_JITTER_MS = "0"
 CANARY_ENABLED = "true"
 PASS_THROUGH_PATHS = "/health,/ready,/.well-known,/auth/refresh,/login"
 LURE_PATHS = "/api/v1/export/records,/api/v1/internal/keys,/api/v1/admin/ledger"

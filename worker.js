@@ -1,5 +1,5 @@
 /**
- * Oubliette Architecture — Cloudflare Worker Edge Shunt (Layer 0 -> Layer 1) v1.6.0
+ * Oubliette Architecture — Cloudflare Worker Edge Shunt (Layer 0 -> Layer 1) v1.7.0
  * Copyright (c) 2026 SiSu
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -33,6 +33,13 @@ const VALID_DECOY_SCHEMA_PROFILES = new Set([
   "ledger",
   "metrics-series",
 ]);
+const DEFAULT_TELEMETRY_DECOY_STYLE = "status-summary";
+const VALID_TELEMETRY_DECOY_STYLES = new Set([
+  "status-summary",
+  "auth-shell",
+  "metrics-stub",
+]);
+const DEFAULT_DECOY_API_VERSION = "2026-04-01";
 const CANARY_DOMAIN_PREFIX = "oubliette-canary-v1:";
 const SCHEMA_PROFILE_HEADER = "X-SiSu-Schema-Profile";
 const DEFAULT_PROTECTED_PATH_PREFIXES = "/api/";
@@ -67,27 +74,30 @@ const ROBOTS_TXT_BODY = [
   "Disallow: /api/v1/internal/keys",
   "Disallow: /api/v1/admin/ledger",
 ].join("\n");
-const LURE_HTML_BODY = [
-  "<!DOCTYPE html>",
-  '<html lang="en-GB">',
-  "<head>",
-  '  <meta charset="utf-8">',
-  '  <meta name="viewport" content="width=device-width, initial-scale=1">',
-  "  <title>Northstar Data Exchange — Partner Records Directory</title>",
-  "</head>",
-  "<body>",
-  "  <main>",
-  "    <h1>Northstar Data Exchange — Partner Records Directory</h1>",
-  "    <p>Authorised integration endpoints for partner catalogue synchronisation and scheduled ledger extracts.</p>",
-  "    <ul>",
-  '      <li><a href="/api/v1/records">Partner Records Feed (/api/v1/records)</a></li>',
-  '      <li><a href="/api/v1/export/records">Bulk Records Export (/api/v1/export/records)</a></li>',
-  "    </ul>",
-  "    <p>Use your partner credentials when retrieving programme datasets or archive manifests.</p>",
-  "  </main>",
-  "</body>",
-  "</html>",
-].join("\n");
+function buildLureHtmlBody(brandName) {
+  const safeBrand = escapeHtmlAttr(brandName || "API Workspace");
+  return [
+    "<!DOCTYPE html>",
+    '<html lang="en-GB">',
+    "<head>",
+    '  <meta charset="utf-8">',
+    '  <meta name="viewport" content="width=device-width, initial-scale=1">',
+    `  <title>${safeBrand} — Partner Records Directory</title>`,
+    "</head>",
+    "<body>",
+    "  <main>",
+    `    <h1>${safeBrand} — Partner Records Directory</h1>`,
+    "    <p>Authorised integration endpoints for partner catalogue synchronisation and scheduled ledger extracts.</p>",
+    "    <ul>",
+    '      <li><a href="/api/v1/records">Partner Records Feed (/api/v1/records)</a></li>',
+    '      <li><a href="/api/v1/export/records">Bulk Records Export (/api/v1/export/records)</a></li>',
+    "    </ul>",
+    "    <p>Use your partner credentials when retrieving programme datasets or archive manifests.</p>",
+    "  </main>",
+    "</body>",
+    "</html>",
+  ].join("\n");
+}
 
 /**
  * Strip all client-supplied X-Oubliette-* headers (case-insensitive) prior to
@@ -431,26 +441,146 @@ function extractPathSlug(pathname) {
   return "catalog";
 }
 
-function applyOperationalHeaders(headers, page = 1) {
-  if (!headers.get("X-Request-ID")) {
-    const reqId =
-      typeof crypto.randomUUID === "function"
-        ? crypto.randomUUID()
-        : `req-${Date.now().toString(16)}`;
-    headers.set("X-Request-ID", reqId);
+export function resolveDecoyBrandName(rawHost, env) {
+  const explicit =
+    typeof env?.DECOY_BRAND_NAME === "string" ? env.DECOY_BRAND_NAME.trim() : "";
+  if (explicit) {
+    return explicit;
   }
-  if (!headers.get("X-RateLimit-Limit")) {
-    headers.set("X-RateLimit-Limit", String(DEFAULT_RATE_LIMIT));
+  const host = String(rawHost || "").split(",")[0].trim().toLowerCase();
+  if (!host) {
+    return "API Workspace";
   }
-  if (!headers.get("X-RateLimit-Remaining")) {
+  let hostname = host;
+  if (hostname.startsWith("[")) {
+    return "API Workspace";
+  }
+  hostname = hostname.split(":")[0].trim();
+  if (
+    !hostname ||
+    hostname === "localhost" ||
+    hostname.endsWith(".localhost") ||
+    /^\d{1,3}(\.\d{1,3}){3}$/.test(hostname) ||
+    hostname.includes(":")
+  ) {
+    return "API Workspace";
+  }
+  while (/^(?:api|cf-edge|www|edge)\./i.test(hostname)) {
+    hostname = hostname.replace(/^(?:api|cf-edge|www|edge)\./i, "");
+  }
+  const stem = hostname.split(".")[0] || "";
+  if (!stem || stem === "localhost") {
+    return "API Workspace";
+  }
+  const titled = stem
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(" ");
+  return titled || "API Workspace";
+}
+
+function toServiceSlug(brandName) {
+  return (
+    String(brandName || "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "edge"
+  );
+}
+
+function resolveDecoyApiVersion(env) {
+  const raw =
+    typeof env?.DECOY_API_VERSION === "string" ? env.DECOY_API_VERSION.trim() : "";
+  return raw || DEFAULT_DECOY_API_VERSION;
+}
+
+function resolveTelemetryDecoyStyle(env) {
+  const raw =
+    typeof env?.TELEMETRY_DECOY_STYLE === "string"
+      ? env.TELEMETRY_DECOY_STYLE.trim().toLowerCase()
+      : "";
+  return VALID_TELEMETRY_DECOY_STYLES.has(raw) ? raw : DEFAULT_TELEMETRY_DECOY_STYLE;
+}
+
+function resolveDecoyLatencyJitterMs(env) {
+  const raw =
+    typeof env?.DECOY_LATENCY_JITTER_MS === "string"
+      ? env.DECOY_LATENCY_JITTER_MS.trim()
+      : "";
+  if (!raw || raw === "0") {
+    return 0;
+  }
+  const rangeMatch = /^(\d+)-(\d+)$/.exec(raw);
+  if (rangeMatch) {
+    const min = Math.min(2000, Math.max(0, Number(rangeMatch[1])));
+    const max = Math.min(2000, Math.max(min, Number(rangeMatch[2])));
+    return min + Math.floor(Math.random() * (max - min + 1));
+  }
+  if (/^\d+$/.test(raw)) {
+    const max = Math.min(2000, Math.max(0, Number(raw)));
+    return max > 0 ? Math.floor(Math.random() * (max + 1)) : 0;
+  }
+  return 0;
+}
+
+async function applyDecoyJitter(env) {
+  const ms = resolveDecoyLatencyJitterMs(env);
+  if (ms > 0) {
+    await new Promise((resolve) => setTimeout(resolve, ms));
+  }
+}
+
+function applyOperationalHeaders(headers, options = {}) {
+  const page = typeof options === "number" ? options : options.page ?? 1;
+  const sessionId = typeof options === "object" ? options.sessionId || "" : "";
+  const contentBytes = typeof options === "object" ? options.contentBytes || null : null;
+  const env = typeof options === "object" ? options.env || {} : {};
+  const noStore = typeof options === "object" ? Boolean(options.noStore) : false;
+  const lastModifiedMs =
+    typeof options === "object" && Number.isFinite(options.lastModifiedMs)
+      ? options.lastModifiedMs
+      : null;
+
+  if (!headers.get("X-Request-Id")) {
+    let reqId;
+    if (contentBytes && contentBytes.length >= 8) {
+      reqId = `req_${bytesToHex(contentBytes.slice(0, 8))}`;
+    } else {
+      const rnd = new Uint8Array(8);
+      crypto.getRandomValues(rnd);
+      reqId = `req_${bytesToHex(rnd)}`;
+    }
+    headers.set("X-Request-Id", reqId);
+  }
+  if (!headers.get("RateLimit-Limit")) {
+    headers.set("RateLimit-Limit", String(DEFAULT_RATE_LIMIT));
+  }
+  if (!headers.get("RateLimit-Remaining")) {
     const safePage = Number.isFinite(page) && page >= 1 ? Math.floor(page) : 1;
-    headers.set("X-RateLimit-Remaining", String(Math.max(1, DEFAULT_RATE_LIMIT - safePage)));
+    const sessionOffset = sessionId ? hashStringUint32(sessionId) % 7 : 0;
+    headers.set(
+      "RateLimit-Remaining",
+      String(Math.max(1, DEFAULT_RATE_LIMIT - sessionOffset - safePage))
+    );
   }
-  if (!headers.get("X-RateLimit-Reset")) {
+  if (!headers.get("RateLimit-Reset")) {
     const resetEpoch = (Math.floor(Date.now() / 60000) + 1) * 60;
-    headers.set("X-RateLimit-Reset", String(resetEpoch));
+    headers.set("RateLimit-Reset", String(resetEpoch));
   }
-  headers.set("Cache-Control", "no-store");
+  if (!headers.get("Vary")) {
+    headers.set("Vary", "Accept-Encoding, Authorization");
+  }
+  if (!headers.get("X-Content-Type-Options")) {
+    headers.set("X-Content-Type-Options", "nosniff");
+  }
+  if (!headers.get("X-Api-Version")) {
+    headers.set("X-Api-Version", resolveDecoyApiVersion(env));
+  }
+  if (lastModifiedMs !== null && !headers.get("Last-Modified")) {
+    headers.set("Last-Modified", new Date(lastModifiedMs).toUTCString());
+  }
+  headers.set("Cache-Control", noStore ? "no-store" : "private, max-age=15");
 }
 const BATCH_SIZE_PERMUTATIONS = [
   [3, 4, 5],
@@ -537,86 +667,75 @@ async function computeHmacSha256(secret, message) {
   return computeHmacSha256Bytes(secret, TEXT_ENCODER.encode(message));
 }
 
-/**
- * Encode cursor state as UTF-8 bytes:
- *   v2|<sessionId>|<schemaIdx>|<region>|<page>|<tsMs> + 0x1f + 16-byte truncated HMAC-SHA256
- * then unpadded base64url-encode the whole buffer into a single contiguous [A-Za-z0-9_-]+ token.
- */
-async function createSignedCursor({ secret, sessionId, schemaIdx, region, page, tsMs }) {
-  const stateStr = `${CURSOR_VERSION_PREFIX}|${sessionId}|${schemaIdx}|${region}|${page}|${tsMs}`;
-  const stateBytes = TEXT_ENCODER.encode(stateStr);
-  const fullMac = await computeHmacSha256Bytes(secret, stateBytes);
-  const mac = fullMac.slice(0, CURSOR_MAC_TRUNC_LENGTH);
+const BASE62_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
-  const raw = new Uint8Array(stateBytes.length + 1 + CURSOR_MAC_TRUNC_LENGTH);
-  raw.set(stateBytes, 0);
-  raw[stateBytes.length] = CURSOR_SEPARATOR_BYTE;
-  raw.set(mac, stateBytes.length + 1);
-
-  return bytesToBase64Url(raw);
+function bytesToBase62(bytes, length = 10, offset = 0) {
+  let out = "";
+  for (let i = 0; i < length; i += 1) {
+    const b = bytes[(offset + i) % bytes.length];
+    out += BASE62_ALPHABET[b % 62];
+  }
+  return out;
 }
 
 /**
- * Verify an incoming ?cursor= token in constant time via crypto.subtle.timingSafeEqual
- * and return its sticky session state when valid, or null otherwise.
+ * Compact signed ?cursor= token:
+ *   base64url(JSON.stringify({ p: <page>, t: <epochSec>, s: <8-byte-hmac-base64url> }))
+ * ~48-52 chars, signed with OUBLIETTE_CURSOR_SECRET.
  */
-async function verifySignedCursor(rawCursor, secret) {
+async function createSignedCursor({ secret, page, epochSec, routeKey }) {
+  const fullMac = await computeHmacSha256(secret, `${page}:${epochSec}:${routeKey}`);
+  const s = bytesToBase64Url(fullMac.slice(0, 8));
+  const payload = JSON.stringify({ p: page, t: epochSec, s });
+  return bytesToBase64Url(TEXT_ENCODER.encode(payload));
+}
+
+/**
+ * Verify an incoming compact ?cursor= token in constant time via crypto.subtle.timingSafeEqual
+ * and return { page, epochSec } when valid, or null otherwise.
+ */
+async function verifySignedCursor(rawCursor, secret, routeKey = "") {
   const decoded = base64UrlToBytes(rawCursor);
-  if (!decoded || decoded.length < 2 + CURSOR_MAC_TRUNC_LENGTH) {
+  if (!decoded || decoded.length < 16 || decoded.length > 256) {
     return null;
   }
 
-  const sepIdx = decoded.length - CURSOR_MAC_TRUNC_LENGTH - 1;
-  if (decoded[sepIdx] !== CURSOR_SEPARATOR_BYTE) {
-    return null;
-  }
-
-  const stateBytes = decoded.slice(0, sepIdx);
-  const providedMac = decoded.slice(sepIdx + 1);
-  const expectedFullMac = await computeHmacSha256Bytes(secret, stateBytes);
-  const expectedMac = expectedFullMac.slice(0, CURSOR_MAC_TRUNC_LENGTH);
-
-  if (!crypto.subtle.timingSafeEqual(providedMac, expectedMac)) {
-    return null;
-  }
-
-  let stateStr;
+  let parsed;
   try {
-    stateStr = TEXT_DECODER.decode(stateBytes);
+    parsed = JSON.parse(TEXT_DECODER.decode(decoded));
   } catch {
     return null;
   }
 
-  const parts = stateStr.split("|");
-  if (parts.length !== 6) {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return null;
+  }
+  const { p, t, s } = parsed;
+  if (
+    !Number.isSafeInteger(p) ||
+    p < 1 ||
+    p >= 0xfffffffe ||
+    !Number.isSafeInteger(t) ||
+    t < 1 ||
+    typeof s !== "string" ||
+    s.length < 10 ||
+    s.length > 16
+  ) {
     return null;
   }
 
-  const [version, sessionId, schemaIdxStr, region, pageStr, tsMsStr] = parts;
-  if (version !== CURSOR_VERSION_PREFIX) {
-    return null;
-  }
-  if (!/^[0-9a-f]{8}$/.test(sessionId)) {
-    return null;
-  }
-  if (!/^[0-2]$/.test(schemaIdxStr)) {
-    return null;
-  }
-  if (!DECOY_REGIONS.includes(region)) {
-    return null;
-  }
-  if (!/^[1-9][0-9]*$/.test(pageStr) || !/^[1-9][0-9]*$/.test(tsMsStr)) {
+  const providedMac = base64UrlToBytes(s);
+  if (!providedMac || providedMac.length !== 8) {
     return null;
   }
 
-  const schemaIdx = Number(schemaIdxStr);
-  const page = Number(pageStr);
-  const tsMs = Number(tsMsStr);
-  if (!Number.isSafeInteger(page) || page >= 0xfffffffe || !Number.isSafeInteger(tsMs)) {
+  const expectedFullMac = await computeHmacSha256(secret, `${p}:${t}:${routeKey}`);
+  const expectedMac = expectedFullMac.slice(0, 8);
+  if (!crypto.subtle.timingSafeEqual(providedMac, expectedMac)) {
     return null;
   }
 
-  return { sessionId, schemaIdx, region, page, tsMs };
+  return { page: p, epochSec: t };
 }
 
 function isDashboardRoute(pathname) {
@@ -627,75 +746,74 @@ function isTelemetryRoute(pathname) {
   return pathname === "/telemetry" || pathname.startsWith("/telemetry/");
 }
 
+function isExportRoute(pathname) {
+  return pathname === "/api/v1/export/records" || pathname.startsWith("/api/v1/export/");
+}
+
 function isFragmentRoute(pathname) {
   return pathname === "/api/v1/keys/fragment" || pathname.startsWith("/api/v1/keys/fragment/");
 }
 
 /**
- * Parse an optional incoming ?cursor=<base64url-hmac> token, preserve sticky sessionId,
- * schemaIdx, and region across hops while monotonically incrementing page and jittering
- * UTC timestamps, and mint the next opaque signed cursor and continuation path.
+ * Parse an optional incoming ?cursor=<base64url> token and seed deterministically from
+ * (tenant_id, route_key, cursor_page, daily_bucket) so repeating GET requests yield
+ * identical payloads & ETags while advancing ?cursor= serves strictly older timestamps.
  */
 async function resolveCursorContext(requestUrl, incomingHeaders, env) {
   const secret = resolveCursorSecret(env);
-  const tenantKey = resolveTenantKey(env);
+  const tenantKey = resolveTenantKey(env, incomingHeaders);
   const rawCursor = requestUrl.searchParams.get("cursor") || "";
   const isTelemetry = isTelemetryRoute(requestUrl.pathname);
   const effectiveHost = extractEffectiveHost(requestUrl, incomingHeaders);
   const hostRegion = resolveHostRegion(effectiveHost);
+  const routeKey = normalizePaginationPath(requestUrl.pathname);
+  const dailyBucket = new Date().toISOString().slice(0, 10);
 
-  const decoded = rawCursor ? await verifySignedCursor(rawCursor, secret) : null;
+  const decoded = rawCursor ? await verifySignedCursor(rawCursor, secret, routeKey) : null;
 
-  let sessionId;
-  let schemaIdx;
-  let region;
+  const sessionEntropy = await computeHmacSha256(
+    secret,
+    `session|${tenantKey}|${routeKey}|${dailyBucket}|${effectiveHost}`
+  );
+  const sessionId = bytesToHex(sessionEntropy.slice(0, 4));
+  const schemaIdx = sessionEntropy[4] % 3;
+  const region = hostRegion;
+
   let page;
-  let tsMs;
+  let epochSec;
 
   if (decoded) {
-    sessionId = decoded.sessionId;
-    schemaIdx = decoded.schemaIdx;
-    region = decoded.region;
     page = decoded.page + 1;
-
     const jitterDigest = await computeHmacSha256(
       secret,
-      `jitter|${sessionId}|${page}|${requestUrl.pathname}|${tenantKey}`
+      `jitter|${tenantKey}|${routeKey}|${page}|${dailyBucket}`
     );
     const jitterUint =
       ((jitterDigest[0] << 16) | (jitterDigest[1] << 8) | jitterDigest[2]) >>> 0;
 
     if (isTelemetry) {
-      const advanceMs = 1000 + (jitterUint % 14001); // 1,000..15,000 ms
-      tsMs = decoded.tsMs + advanceMs;
+      const advanceSec = 5 + (jitterUint % 55);
+      epochSec = decoded.epochSec + advanceSec;
     } else {
-      const stepBackMs = 1500 + (jitterUint % 43501); // 1,500..45,000 ms
-      tsMs = Math.max(1000, decoded.tsMs - stepBackMs);
+      const stepBackSec = 1500 + (jitterUint % 1800); // 25..55 min strictly older per page
+      epochSec = Math.max(1000, decoded.epochSec - stepBackSec);
     }
   } else {
-    const randomSessionBytes = new Uint8Array(4);
-    crypto.getRandomValues(randomSessionBytes);
-    sessionId = bytesToHex(randomSessionBytes);
-
-    const sessionEntropy = await computeHmacSha256(
-      secret,
-      `session|${sessionId}|${requestUrl.pathname}|${tenantKey}`
-    );
-    schemaIdx = sessionEntropy[0] % 3;
-    region = hostRegion;
     page = 1;
-
-    const initJitterUint =
-      ((sessionEntropy[2] << 16) | (sessionEntropy[3] << 8) | sessionEntropy[4]) >>> 0;
-    const initialJitterMs = 5000 + (initJitterUint % 85001); // 5,000..90,000 ms
-    tsMs = Math.max(1000, Date.now() - initialJitterMs);
+    const dayStartMs = Date.parse(`${dailyBucket}T08:00:00.000Z`);
+    const bizOffsetSec =
+      (((sessionEntropy[5] << 16) | (sessionEntropy[6] << 8) | sessionEntropy[7]) >>> 0) %
+      (10 * 3600);
+    epochSec = Math.floor(dayStartMs / 1000) + bizOffsetSec;
   }
+
+  const tsMs = epochSec * 1000;
 
   let continuationPath;
   if (isFragmentRoute(requestUrl.pathname)) {
     const fragmentDigest = await computeHmacSha256(
       secret,
-      `fragment-id|${sessionId}|${page}|${tenantKey}`
+      `fragment-id|${sessionId}|${page}|${tenantKey}|${dailyBucket}`
     );
     const nextFragmentId = formatDeterministicUuid(fragmentDigest);
     continuationPath = `/api/v1/keys/fragment/${nextFragmentId}`;
@@ -708,15 +826,13 @@ async function resolveCursorContext(requestUrl, incomingHeaders, env) {
   const [nextCursor, contentBytes] = await Promise.all([
     createSignedCursor({
       secret,
-      sessionId,
-      schemaIdx,
-      region,
       page,
-      tsMs,
+      epochSec,
+      routeKey,
     }),
     computeHmacSha256(
       secret,
-      `content|${sessionId}|${requestUrl.pathname}|${page}|${tenantKey}`
+      `content|${tenantKey}|${routeKey}|${page}|${dailyBucket}|${effectiveHost}`
     ),
   ]);
   const nextUrl = `${continuationPath}?cursor=${nextCursor}`;
@@ -726,7 +842,11 @@ async function resolveCursorContext(requestUrl, incomingHeaders, env) {
     schemaIdx,
     region,
     page,
+    epochSec,
     tsMs,
+    effectiveHost,
+    routeKey,
+    dailyBucket,
     continuationPath,
     nextCursor,
     nextUrl,
@@ -789,17 +909,51 @@ function buildItemTimestamps(pageTsMs, count, contentBytes) {
   const timestamps = [];
   let currentMs = pageTsMs;
   for (let i = 0; i < count; i += 1) {
-    const stepMs = 85 + (contentBytes[(10 + i) % contentBytes.length] % 160); // 85..244ms
-    currentMs = Math.max(1, currentMs - stepMs);
+    const stepSec = 18 + (contentBytes[(10 + i) % contentBytes.length] % 240); // 18..257s
+    currentMs = Math.max(1000, currentMs - stepSec * 1000);
     timestamps.push(new Date(currentMs).toISOString());
   }
   return timestamps;
 }
 
-function buildDashboardDecoyResponse(requestUrl, cursorCtx) {
-  const nonceBytes = new Uint8Array(16);
-  crypto.getRandomValues(nonceBytes);
-  const csrfNonce = bytesToHex(nonceBytes);
+const ORG_ACCOUNT_POOL = [
+  "Meridian Logistics Ltd",
+  "Harbourview Clearing",
+  "Kestrel Cloud Systems",
+  "Bramblegate Financial",
+  "Tidewater Telemetry",
+  "Alderney Freight",
+  "Pennine Grid Services",
+  "Solent Data Works",
+  "Cromarty Partners",
+  "Waverley Compute",
+  "Chiltern Treasury",
+  "Severn Valley Infrastructure",
+];
+const RECORD_STATUS_ENUMS = ["settled", "active", "pending_review", "archived"];
+
+async function finalizeJsonDecoyResponse(payload, headers, cursorCtx, env, { noStore = false, lastModifiedMs = null } = {}) {
+  const body = JSON.stringify(payload);
+  const etagHex = (await sha256Hex(body)).slice(0, 32);
+  headers.set("ETag", `"${etagHex}"`);
+  applyOperationalHeaders(headers, {
+    page: cursorCtx.page,
+    sessionId: cursorCtx.sessionId,
+    contentBytes: cursorCtx.contentBytes,
+    env,
+    noStore,
+    lastModifiedMs,
+  });
+  return new Response(body, {
+    status: 200,
+    headers,
+  });
+}
+
+function buildDashboardDecoyResponse(requestUrl, cursorCtx, env) {
+  const brandName = resolveDecoyBrandName(cursorCtx.effectiveHost, env);
+  const safeBrand = escapeHtmlAttr(brandName);
+  const csrfToken = bytesToHex(cursorCtx.contentBytes.slice(0, 16));
   const ssoUrl = `${escapeHtmlAttr(cursorCtx.continuationPath)}?cursor=${cursorCtx.nextCursor}`;
   const safeRegion = escapeHtmlAttr(cursorCtx.region);
   const html = [
@@ -808,14 +962,14 @@ function buildDashboardDecoyResponse(requestUrl, cursorCtx) {
     "<head>",
     '  <meta charset="utf-8">',
     '  <meta name="viewport" content="width=device-width, initial-scale=1">',
-    "  <title>Northstar Workspace — Sign in</title>",
+    `  <title>${safeBrand} — Sign in</title>`,
     "  <style>",
     "    body { font-family: system-ui, -apple-system, sans-serif; margin: 0; background: #f7f5f9; color: #12101a; }",
     "    main { max-width: 420px; margin: 72px auto; padding: 32px; background: #ffffff; border: 1px solid #eceaf0; border-radius: 12px; }",
     "    h1 { font-size: 24px; margin: 0 0 8px; }",
     "    p { font-size: 15px; line-height: 1.5; color: #4a4558; margin: 0 0 24px; }",
     "    label { display: block; font-size: 14px; font-weight: 600; margin-bottom: 6px; }",
-    "    input[type=email] { width: 100%; box-sizing: border-box; padding: 12px 14px; font-size: 15px; border: 1px solid #d5d1df; border-radius: 8px; margin-bottom: 16px; }",
+    "    input[type=email], input[type=password] { width: 100%; box-sizing: border-box; padding: 12px 14px; font-size: 15px; border: 1px solid #d5d1df; border-radius: 8px; margin-bottom: 16px; }",
     "    button { width: 100%; padding: 12px 16px; font-size: 15px; font-weight: 600; color: #ffffff; background: #12101a; border: 0; border-radius: 999px; cursor: pointer; }",
     "    .sso { display: block; margin-top: 16px; text-align: center; font-size: 14px; color: #12101a; }",
     "    .meta { margin-top: 20px; text-align: center; font-size: 13px; color: #4a4558; }",
@@ -823,16 +977,18 @@ function buildDashboardDecoyResponse(requestUrl, cursorCtx) {
     "</head>",
     "<body>",
     `  <main data-region="${safeRegion}">`,
-    "    <h1>Sign in to your workspace</h1>",
-    "    <p>Enter your work email address to continue with single sign-on.</p>",
+    `    <h1>Sign in to ${safeBrand}</h1>`,
+    "    <p>Enter your work email and password, or continue with single sign-on.</p>",
     '    <form method="post" action="/auth/session">',
-    `      <input type="hidden" name="csrf_nonce" value="${csrfNonce}">`,
+    `      <input type="hidden" name="csrf_token" value="${csrfToken}">`,
     `      <input type="hidden" name="state" value="${cursorCtx.nextCursor}">`,
     '      <label for="workspace-email">Work email</label>',
     '      <input id="workspace-email" name="email" type="email" autocomplete="username" placeholder="name@company.co.uk" required>',
-    '      <button type="submit">Continue</button>',
+    '      <label for="workspace-password">Password</label>',
+    '      <input id="workspace-password" name="password" type="password" autocomplete="current-password" required>',
+    '      <button type="submit">Continue with SSO</button>',
     "    </form>",
-    `    <a class="sso" href="${ssoUrl}">Sign in with enterprise SSO</a>`,
+    `    <a class="sso" href="${ssoUrl}">Use enterprise identity provider</a>`,
     `    <p class="meta">Region: ${safeRegion}</p>`,
     "  </main>",
     "</body>",
@@ -841,9 +997,18 @@ function buildDashboardDecoyResponse(requestUrl, cursorCtx) {
 
   const headers = new Headers({
     "Content-Type": "text/html; charset=utf-8",
-    "Cache-Control": "no-store",
+    "X-Frame-Options": "DENY",
+    "Content-Security-Policy": "default-src 'self'; style-src 'unsafe-inline'",
+    "Referrer-Policy": "strict-origin-when-cross-origin",
   });
-  applyOperationalHeaders(headers, cursorCtx.page);
+  applyOperationalHeaders(headers, {
+    page: cursorCtx.page,
+    sessionId: cursorCtx.sessionId,
+    contentBytes: cursorCtx.contentBytes,
+    env,
+    noStore: true,
+    lastModifiedMs: cursorCtx.tsMs,
+  });
   return new Response(html, {
     status: 200,
     headers,
@@ -917,6 +1082,9 @@ export async function deriveCanaryIdentifier({ canaryKey, tenantId, anchor, kind
   if (kind === "trace_code") {
     return `TC-${macHex.slice(0, 4).toUpperCase()}-${macHex.slice(4, 10).toUpperCase()}`;
   }
+  if (kind === "external_ref") {
+    return `ext_${macHex.slice(0, 10)}`;
+  }
   return `ref_${macHex.slice(0, 10)}`;
 }
 
@@ -924,72 +1092,122 @@ async function buildTelemetryDecoyResponse(requestUrl, cursorCtx, env, incomingH
   const b = cursorCtx.contentBytes;
   const generatedAt = new Date(cursorCtx.tsMs).toISOString();
   const region = cursorCtx.region;
-  const sessionOffset = parseInt(cursorCtx.sessionId.slice(0, 2), 16) % 4;
-  const baseP50 = Math.round((14 + (b[1] % 18) + (b[2] % 10) * 0.1) * 10) / 10;
-  const p95 = Math.round((baseP50 * 2.1 + (b[3] % 9)) * 10) / 10;
-  const p99 = Math.round((p95 * 1.45 + (b[4] % 12)) * 10) / 10;
-  const availability = Math.round((0.999 + (b[5] % 9) * 0.0001) * 10000) / 10000;
-  const cacheHit = Math.round((0.82 + (b[6] % 15) * 0.01) * 1000) / 1000;
-  const selfUrl = `${requestUrl.pathname}${requestUrl.search}`;
+  const brandName = resolveDecoyBrandName(cursorCtx.effectiveHost, env);
+  const serviceSlug = toServiceSlug(brandName);
+  const telemetryStyle = resolveTelemetryDecoyStyle(env);
+  const apiVersion = resolveDecoyApiVersion(env);
+  const telemetryHeaders = new Headers({
+    "Content-Type": "application/json; charset=utf-8",
+  });
 
-  const latencyCount = 3 + ((sessionOffset + cursorCtx.page) % 4);
-  const availabilityCount = 3 + ((sessionOffset + cursorCtx.page + 1) % 4);
-  const cacheCount = 3 + ((sessionOffset + cursorCtx.page + 2) % 4);
-
-  const latencySamples = [];
-  for (let i = 0; i < latencyCount; i += 1) {
-    const delta = ((b[7 + i] % 19) - 9) * 0.1;
-    latencySamples.push(Math.round(Math.max(1.0, baseP50 + delta) * 10) / 10);
+  if (telemetryStyle === "auth-shell") {
+    const payload = {
+      status: "ok",
+      scope: "public",
+      message: "Detailed telemetry requires session authentication.",
+    };
+    return finalizeJsonDecoyResponse(payload, telemetryHeaders, cursorCtx, env, {
+      noStore: true,
+      lastModifiedMs: cursorCtx.tsMs,
+    });
   }
 
-  const availabilitySamples = [];
-  for (let i = 0; i < availabilityCount; i += 1) {
-    const delta = ((b[14 + i] % 5) - 2) * 0.0001;
-    const clamped = Math.min(1, Math.max(0.99, availability + delta));
-    availabilitySamples.push(Math.round(clamped * 10000) / 10000);
+  if (telemetryStyle === "metrics-stub") {
+    const sessionOffset = parseInt(cursorCtx.sessionId.slice(0, 2), 16) % 4;
+    const baseP50 = Math.round((14 + (b[1] % 18) + (b[2] % 10) * 0.1) * 10) / 10;
+    const p95 = Math.round((baseP50 * 2.1 + (b[3] % 9)) * 10) / 10;
+    const p99 = Math.round((p95 * 1.45 + (b[4] % 12)) * 10) / 10;
+    const availability = Math.round((0.999 + (b[5] % 9) * 0.0001) * 10000) / 10000;
+    const cacheHit = Math.round((0.82 + (b[6] % 15) * 0.01) * 1000) / 1000;
+    const selfUrl = `${requestUrl.pathname}${requestUrl.search}`;
+
+    const latencyCount = 3 + ((sessionOffset + cursorCtx.page) % 4);
+    const availabilityCount = 3 + ((sessionOffset + cursorCtx.page + 1) % 4);
+    const cacheCount = 3 + ((sessionOffset + cursorCtx.page + 2) % 4);
+
+    const latencySamples = [];
+    for (let i = 0; i < latencyCount; i += 1) {
+      const delta = ((b[7 + i] % 19) - 9) * 0.1;
+      latencySamples.push(Math.round(Math.max(1.0, baseP50 + delta) * 10) / 10);
+    }
+
+    const availabilitySamples = [];
+    for (let i = 0; i < availabilityCount; i += 1) {
+      const delta = ((b[14 + i] % 5) - 2) * 0.0001;
+      const clamped = Math.min(1, Math.max(0.99, availability + delta));
+      availabilitySamples.push(Math.round(clamped * 10000) / 10000);
+    }
+
+    const cacheSamples = [];
+    for (let i = 0; i < cacheCount; i += 1) {
+      const delta = ((b[21 + i] % 11) - 5) * 0.001;
+      const clamped = Math.min(0.999, Math.max(0.5, cacheHit + delta));
+      cacheSamples.push(Math.round(clamped * 1000) / 1000);
+    }
+
+    const payload = {
+      status: "ok",
+      service: `${serviceSlug}-api-gateway`,
+      service_health: "healthy",
+      window_seconds: 300,
+      region,
+      generated_at: generatedAt,
+      series: [
+        {
+          metric: "edge_request_latency_ms",
+          unit: "ms",
+          p50: baseP50,
+          p95,
+          p99,
+          samples: latencySamples,
+        },
+        {
+          metric: "origin_availability_ratio",
+          unit: "ratio",
+          value: availability,
+          samples: availabilitySamples,
+        },
+        {
+          metric: "cache_hit_ratio",
+          unit: "ratio",
+          value: cacheHit,
+          samples: cacheSamples,
+        },
+      ],
+      next_cursor: cursorCtx.nextCursor,
+      links: {
+        self: selfUrl,
+        next: cursorCtx.nextUrl,
+      },
+    };
+
+    if (isCanaryEnabled(env)) {
+      const canaryKey = await resolveCanaryKey(env);
+      const tenantId = resolveTenantKey(env, incomingHeaders);
+      payload.trace_code = await deriveCanaryIdentifier({
+        canaryKey,
+        tenantId,
+        anchor: generatedAt,
+        kind: "trace_code",
+      });
+    }
+
+    return finalizeJsonDecoyResponse(payload, telemetryHeaders, cursorCtx, env, {
+      noStore: false,
+      lastModifiedMs: cursorCtx.tsMs,
+    });
   }
 
-  const cacheSamples = [];
-  for (let i = 0; i < cacheCount; i += 1) {
-    const delta = ((b[21 + i] % 11) - 5) * 0.001;
-    const clamped = Math.min(0.999, Math.max(0.5, cacheHit + delta));
-    cacheSamples.push(Math.round(clamped * 1000) / 1000);
-  }
-
+  // Default: "status-summary"
+  const uptimePct = Math.round((99.96 + (b[2] % 4) * 0.01) * 100) / 100;
   const payload = {
-    status: "ok",
-    service: "northstar-api-gateway",
-    service_health: "healthy",
-    window_seconds: 300,
+    service: `${serviceSlug}-api`,
+    status: "operational",
     region,
-    generated_at: generatedAt,
-    series: [
-      {
-        metric: "edge_request_latency_ms",
-        unit: "ms",
-        p50: baseP50,
-        p95,
-        p99,
-        samples: latencySamples,
-      },
-      {
-        metric: "origin_availability_ratio",
-        unit: "ratio",
-        value: availability,
-        samples: availabilitySamples,
-      },
-      {
-        metric: "cache_hit_ratio",
-        unit: "ratio",
-        value: cacheHit,
-        samples: cacheSamples,
-      },
-    ],
-    next_cursor: cursorCtx.nextCursor,
-    links: {
-      self: selfUrl,
-      next: cursorCtx.nextUrl,
-    },
+    api_version: apiVersion,
+    uptime_pct: uptimePct,
+    build: `${apiVersion.slice(0, 7).replace("-", ".")}.1-${bytesToHex(b.slice(12, 15))}`,
+    checked_at: generatedAt,
   };
 
   if (isCanaryEnabled(env)) {
@@ -1003,14 +1221,105 @@ async function buildTelemetryDecoyResponse(requestUrl, cursorCtx, env, incomingH
     });
   }
 
-  const telemetryHeaders = new Headers({
-    "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "no-store",
+  return finalizeJsonDecoyResponse(payload, telemetryHeaders, cursorCtx, env, {
+    noStore: false,
+    lastModifiedMs: cursorCtx.tsMs,
   });
-  applyOperationalHeaders(telemetryHeaders, cursorCtx.page);
-  return new Response(JSON.stringify(payload), {
-    status: 200,
-    headers: telemetryHeaders,
+}
+
+async function buildExportDecoyResponse(requestUrl, cursorCtx, env, incomingHeaders) {
+  const b = cursorCtx.contentBytes;
+  const hex = bytesToHex(b);
+  const hasPartOrCursor =
+    requestUrl.searchParams.has("part") || requestUrl.searchParams.has("cursor");
+  const exportId = `exp_${bytesToBase62(b, 10, 0)}`;
+  const headers = new Headers({
+    "Content-Type": "application/json; charset=utf-8",
+  });
+
+  if (!hasPartOrCursor) {
+    const completedMs = cursorCtx.tsMs;
+    const createdMs = completedMs - (140 + (b[3] % 420)) * 1000;
+    const expiresMs = completedMs + 24 * 3600 * 1000;
+    const rowCount = 1240 + ((b[4] << 4) | (b[5] & 0x0f));
+    const byteSize = rowCount * (240 + (b[6] % 95));
+    const completedIso = new Date(completedMs).toISOString();
+    const payload = {
+      id: exportId,
+      object: "export_job",
+      format: "jsonl",
+      status: "completed",
+      row_count: rowCount,
+      byte_size: byteSize,
+      created_at: new Date(createdMs).toISOString(),
+      completed_at: completedIso,
+      expires_at: new Date(expiresMs).toISOString(),
+      checksum_sha256: `${hex}${await sha256Hex(exportId)}`.slice(0, 64),
+      download_url: `/api/v1/export/records?part=1&cursor=${cursorCtx.nextCursor}`,
+    };
+
+    if (isCanaryEnabled(env)) {
+      const canaryKey = await resolveCanaryKey(env);
+      const tenantId = resolveTenantKey(env, incomingHeaders);
+      payload.reference_id = await deriveCanaryIdentifier({
+        canaryKey,
+        tenantId,
+        anchor: completedIso,
+        kind: "reference_id",
+      });
+    }
+
+    return finalizeJsonDecoyResponse(payload, headers, cursorCtx, env, {
+      noStore: false,
+      lastModifiedMs: completedMs,
+    });
+  }
+
+  const rawPart = Number(requestUrl.searchParams.get("part") || cursorCtx.page);
+  const partIndex = Number.isInteger(rawPart) && rawPart >= 1 ? rawPart : cursorCtx.page;
+  const itemCount = pageItemCount(cursorCtx.sessionId, cursorCtx.page, cursorCtx.routeKey);
+  const itemTimestamps = buildItemTimestamps(cursorCtx.tsMs, itemCount, b);
+  const records = [];
+  for (let i = 0; i < itemCount; i += 1) {
+    const account = ORG_ACCOUNT_POOL[(b[i] + partIndex + i) % ORG_ACCOUNT_POOL.length];
+    const status = RECORD_STATUS_ENUMS[(b[i + 5] + i) % RECORD_STATUS_ENUMS.length];
+    const amountCents = 1485 + ((b[i + 2] * 97 + b[i + 7] * 13) % 48500);
+    records.push({
+      id: `rec_${bytesToBase62(b, 10, i * 3 + 2)}`,
+      account,
+      status,
+      amount: Math.round(amountCents) / 100,
+      currency: "USD",
+      region: cursorCtx.region,
+      created_at: itemTimestamps[i],
+    });
+  }
+
+  const payload = {
+    object: "export_chunk",
+    export_id: exportId,
+    part_index: partIndex,
+    format: "jsonl",
+    records,
+    has_more: true,
+    next_cursor: cursorCtx.nextCursor,
+    next_part_url: `/api/v1/export/records?part=${partIndex + 1}&cursor=${cursorCtx.nextCursor}`,
+  };
+
+  if (isCanaryEnabled(env)) {
+    const canaryKey = await resolveCanaryKey(env);
+    const tenantId = resolveTenantKey(env, incomingHeaders);
+    payload.reference_id = await deriveCanaryIdentifier({
+      canaryKey,
+      tenantId,
+      anchor: itemTimestamps[0] || new Date(cursorCtx.tsMs).toISOString(),
+      kind: "reference_id",
+    });
+  }
+
+  return finalizeJsonDecoyResponse(payload, headers, cursorCtx, env, {
+    noStore: true,
+    lastModifiedMs: Date.parse(itemTimestamps[0] || new Date(cursorCtx.tsMs).toISOString()),
   });
 }
 
@@ -1020,13 +1329,17 @@ async function buildTelemetryDecoyResponse(requestUrl, cursorCtx, env, incomingH
  * opaque signed HMAC cursors with sticky session/schema/region, and zero static trap fingerprints.
  */
 async function buildFallbackTrapResponse(requestUrl, incomingHeaders, env) {
+  await applyDecoyJitter(env);
   const cursorCtx = await resolveCursorContext(requestUrl, incomingHeaders, env);
 
   if (isDashboardRoute(requestUrl.pathname)) {
-    return buildDashboardDecoyResponse(requestUrl, cursorCtx);
+    return buildDashboardDecoyResponse(requestUrl, cursorCtx, env);
   }
   if (isTelemetryRoute(requestUrl.pathname)) {
     return buildTelemetryDecoyResponse(requestUrl, cursorCtx, env, incomingHeaders);
+  }
+  if (isExportRoute(requestUrl.pathname)) {
+    return buildExportDecoyResponse(requestUrl, cursorCtx, env, incomingHeaders);
   }
 
   const profile = resolveDecoySchemaProfile(env);
@@ -1036,234 +1349,137 @@ async function buildFallbackTrapResponse(requestUrl, incomingHeaders, env) {
   const pageIso = new Date(cursorCtx.tsMs).toISOString();
   const cleanPath = normalizePaginationPath(requestUrl.pathname);
   const pathSlug = extractPathSlug(requestUrl.pathname);
-  const codePrefix = pathSlug.slice(0, 4).toUpperCase().replace(/[^A-Z0-9]/g, "") || "NS";
+  const codePrefix = pathSlug.slice(0, 4).toUpperCase().replace(/[^A-Z0-9]/g, "") || "API";
   const itemCount = pageItemCount(cursorCtx.sessionId, cursorCtx.page, cleanPath);
   const startOffset = computeSessionStartOffset(cursorCtx.sessionId, cursorCtx.page, cleanPath);
   const itemTimestamps = buildItemTimestamps(cursorCtx.tsMs, itemCount, b);
-  const selfUrl = `${requestUrl.pathname}${requestUrl.search}`;
+  const requestId = `req_${hex.slice(0, 16)}`;
 
-  let payload;
-  let canaryKind = "acct_ref";
-  let canaryAnchor = "";
+  let data = [];
+  let canaryKind = "reference_id";
 
   if (profile === "catalog") {
-    const items = [];
     for (let i = 0; i < itemCount; i += 1) {
       const seq = startOffset + i + 1;
       const titleIdx = (b[i] + seq) % CATALOG_TITLES.length;
       const catIdx = (b[i + 5] + seq) % CATALOG_CATEGORIES.length;
-      items.push({
-        sku: `SKU-${codePrefix}-${1000 + seq}`,
+      const priceCents = 1495 + ((b[i] * 73 + b[i + 2] * 19) % 38500);
+      data.push({
+        id: `cat_${bytesToBase62(b, 10, i * 3 + 1)}`,
+        object: "catalog_item",
+        sku: `SKU-${codePrefix}-${bytesToBase62(b, 6, i * 2 + 7)}`,
         title: CATALOG_TITLES[titleIdx],
         category: CATALOG_CATEGORIES[catIdx],
-        unit_price_cents: 1200 + (b[i] % 48) * 250,
+        unit_price: Math.round(priceCents) / 100,
         currency: "USD",
         in_stock: b[i + 8] % 5 !== 0,
+        status: RECORD_STATUS_ENUMS[(b[i + 3] + i) % RECORD_STATUS_ENUMS.length],
         region: cursorCtx.region,
+        created_at: itemTimestamps[i],
         updated_at: itemTimestamps[i],
       });
     }
-    canaryAnchor = `req_${hex.slice(0, 16)}`;
-    canaryKind = "acct_ref";
-    payload = {
-      status: "ok",
-      request_id: canaryAnchor,
-      region: cursorCtx.region,
-      generated_at: pageIso,
-      catalog: items,
-      pagination: {
-        page: cursorCtx.page,
-        page_size: items.length,
-        has_more: true,
-        next_page_token: cursorCtx.nextCursor,
-        next_url: cursorCtx.nextUrl,
-      },
-    };
+    canaryKind = "reference_id";
   } else if (profile === "ledger") {
-    const entries = [];
     for (let i = 0; i < itemCount; i += 1) {
-      const hexOff = i * 12;
       const seq = startOffset + i + 1;
       const memoIdx = (b[i] + seq) % LEDGER_MEMOS.length;
-      entries.push({
-        entry_id: `led_${hex.slice(hexOff, hexOff + 12)}`,
-        account_code: String(1000 + (b[i] % 9) * 100 + (seq % 99)),
+      const amountCents = 2475 + ((b[i] * 131 + b[i + 4] * 29) % 94500);
+      data.push({
+        id: `led_${bytesToBase62(b, 10, i * 3 + 2)}`,
+        object: "ledger_entry",
+        account: ORG_ACCOUNT_POOL[(b[i + 1] + seq) % ORG_ACCOUNT_POOL.length],
+        account_code: String(1040 + (b[i] % 9) * 100 + (seq % 89)),
         direction: b[i + 4] % 2 === 0 ? "credit" : "debit",
-        amount_minor: 500 + (b[i] % 90) * 125,
+        amount: Math.round(amountCents) / 100,
         currency: "USD",
-        status: b[i + 7] % 4 === 0 ? "settled" : "posted",
+        status: RECORD_STATUS_ENUMS[(b[i + 7] + i) % RECORD_STATUS_ENUMS.length],
         memo: LEDGER_MEMOS[memoIdx],
         region: cursorCtx.region,
         posted_at: itemTimestamps[i],
+        created_at: itemTimestamps[i],
+        updated_at: itemTimestamps[i],
       });
     }
-    canaryAnchor = `req_${hex.slice(0, 16)}`;
-    canaryKind = "acct_ref";
-    payload = {
-      status: "ok",
-      request_id: canaryAnchor,
-      region: cursorCtx.region,
-      generated_at: pageIso,
-      entries,
-      pagination: {
-        page: cursorCtx.page,
-        page_size: entries.length,
-        has_more: true,
-        next_page_token: cursorCtx.nextCursor,
-        next_url: cursorCtx.nextUrl,
-      },
-    };
+    canaryKind = "external_ref";
   } else if (profile === "metrics-series") {
-    const series = [];
     for (let i = 0; i < itemCount; i += 1) {
-      const hexOff = i * 12;
       const seq = startOffset + i + 1;
       const def = METRIC_DEFINITIONS[(b[i] + seq) % METRIC_DEFINITIONS.length];
-      const value = Math.round((def.base + (b[i + 3] % 40) * def.scale) * 100) / 100;
+      const value = Math.round((def.base + (b[i + 3] % 40) * def.scale + (b[i + 1] % 9) * 0.01) * 100) / 100;
       const p95 =
         def.unit === "ratio"
-          ? Math.min(1, Math.round((value + 0.04) * 1000) / 1000)
+          ? Math.min(0.999, Math.round((value + 0.043) * 1000) / 1000)
           : Math.round((value * 1.42) * 100) / 100;
-      series.push({
-        series_id: `ser_${hex.slice(hexOff, hexOff + 12)}`,
+      data.push({
+        id: `met_${bytesToBase62(b, 10, i * 3 + 4)}`,
+        object: "metric_point",
         metric: def.metric,
         unit: def.unit,
         value,
         p95,
-        sample_count: 50 + (b[i + 6] % 450),
+        sample_count: 53 + (b[i + 6] % 447),
         window_seconds: 300,
+        status: "active",
         region: cursorCtx.region,
         recorded_at: itemTimestamps[i],
-      });
-    }
-    canaryAnchor = `req_${hex.slice(0, 16)}`;
-    canaryKind = "trace_code";
-    payload = {
-      status: "ok",
-      request_id: canaryAnchor,
-      region: cursorCtx.region,
-      generated_at: pageIso,
-      series,
-      pagination: {
-        page: cursorCtx.page,
-        page_size: series.length,
-        has_more: true,
-        next_page_token: cursorCtx.nextCursor,
-        next_url: cursorCtx.nextUrl,
-      },
-    };
-  } else if (cursorCtx.schemaIdx === 0) {
-    // Schema 0: Partner Records Feed
-    const records = [];
-    for (let i = 0; i < itemCount; i += 1) {
-      const hexOff = i * 12;
-      const seq = startOffset + i + 1;
-      records.push({
-        id: `rec_${hex.slice(hexOff, hexOff + 12)}`,
-        seq,
-        code: `${codePrefix}-${1000 + seq}`,
-        resource: pathSlug,
-        region: cursorCtx.region,
+        created_at: itemTimestamps[i],
         updated_at: itemTimestamps[i],
-        checksum: `sha256:${hexLoop.slice(hexOff + 2, hexOff + 26)}`,
       });
     }
-
-    canaryAnchor = `req_${hex.slice(0, 16)}`;
-    canaryKind = "acct_ref";
-    payload = {
-      status: "ok",
-      request_id: canaryAnchor,
-      region: cursorCtx.region,
-      generated_at: pageIso,
-      records,
-      pagination: {
-        page: cursorCtx.page,
-        page_size: records.length,
-        has_more: true,
-        next_page_token: cursorCtx.nextCursor,
-        next_url: cursorCtx.nextUrl,
-      },
-    };
-  } else if (cursorCtx.schemaIdx === 1) {
-    // Schema 1: Sync / Event Stream
-    const items = [];
-    for (let i = 0; i < itemCount; i += 1) {
-      const hexOff = i * 12;
-      const seq = startOffset + i + 1;
-      items.push({
-        item_id: `itm_${hex.slice(hexOff, hexOff + 12)}`,
-        stream: pathSlug,
-        sequence: 1000 + seq,
-        region: cursorCtx.region,
-        recorded_at: itemTimestamps[i],
-        digest: hexLoop.slice(hexOff + 4, hexOff + 28),
-      });
-    }
-
-    canaryAnchor = `cor_${hex.slice(4, 20)}`;
     canaryKind = "trace_code";
-    payload = {
-      ok: true,
-      correlation_id: canaryAnchor,
-      region: cursorCtx.region,
-      timestamp: pageIso,
-      items,
-      page: cursorCtx.page,
-      shard_cursor: cursorCtx.nextCursor,
-      links: {
-        self: selfUrl,
-        next: cursorCtx.nextUrl,
-      },
-    };
   } else {
-    // Schema 2: Partitioned Snapshots
-    const snapshots = [];
+    // generic-api
+    const idPrefix = pathSlug.includes("invoice") ? "inv" : "rec";
     for (let i = 0; i < itemCount; i += 1) {
-      const hexOff = i * 12;
       const seq = startOffset + i + 1;
-      snapshots.push({
-        snapshot_id: `snp_${hex.slice(hexOff, hexOff + 12)}`,
-        partition: `${pathSlug}-p${String(seq).padStart(3, "0")}`,
+      const amountCents = 1895 + ((b[i] * 113 + b[i + 3] * 37) % 68400);
+      data.push({
+        id: `${idPrefix}_${bytesToBase62(b, 10, i * 3 + 5)}`,
+        object: "record",
+        account: ORG_ACCOUNT_POOL[(b[i + 2] + seq) % ORG_ACCOUNT_POOL.length],
+        resource: pathSlug,
+        amount: Math.round(amountCents) / 100,
+        currency: "USD",
+        status: RECORD_STATUS_ENUMS[(b[i + 5] + i) % RECORD_STATUS_ENUMS.length],
         region: cursorCtx.region,
         created_at: itemTimestamps[i],
-        etag: `etg_${hexLoop.slice(hexOff + 6, hexOff + 22)}`,
+        updated_at: itemTimestamps[i],
+        checksum: `sha256:${hexLoop.slice(i * 6 + 2, i * 6 + 26)}`,
       });
     }
-
-    canaryAnchor = `trc_${hex.slice(8, 24)}`;
-    canaryKind = "trace_code";
-    payload = {
-      result: "success",
-      trace_id: canaryAnchor,
-      region: cursorCtx.region,
-      captured_at: pageIso,
-      snapshots,
-      page: cursorCtx.page,
-      continuation_token: cursorCtx.nextCursor,
-      next_url: cursorCtx.nextUrl,
-    };
+    canaryKind = cursorCtx.schemaIdx === 1 ? "trace_code" : "reference_id";
   }
 
-  if (isCanaryEnabled(env) && canaryAnchor) {
+  const payload = {
+    object: "list",
+    request_id: requestId,
+    request_timestamp: pageIso,
+    region: cursorCtx.region,
+    limit: data.length,
+    has_more: true,
+    next_cursor: cursorCtx.nextCursor,
+    data,
+  };
+
+  if (isCanaryEnabled(env)) {
     const canaryKey = await resolveCanaryKey(env);
     const tenantId = resolveTenantKey(env, incomingHeaders);
     payload[canaryKind] = await deriveCanaryIdentifier({
       canaryKey,
       tenantId,
-      anchor: canaryAnchor,
+      anchor: requestId,
       kind: canaryKind,
     });
   }
 
   const decoyHeaders = new Headers({
     "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "no-store",
   });
-  applyOperationalHeaders(decoyHeaders, cursorCtx.page);
-  return new Response(JSON.stringify(payload), {
-    status: 200,
-    headers: decoyHeaders,
+  const newestMs = Date.parse(itemTimestamps[0] || pageIso);
+  return finalizeJsonDecoyResponse(payload, decoyHeaders, cursorCtx, env, {
+    noStore: false,
+    lastModifiedMs: Number.isFinite(newestMs) ? newestMs : cursorCtx.tsMs,
   });
 }
 
@@ -1312,35 +1528,38 @@ export function getOriginAccessConfig(env) {
  * or rate-limited edge shunts. Zero static trap fingerprints.
  */
 async function buildBenignPaginatedFallback(requestUrl, incomingHeaders, env, { includeCursor = true } = {}) {
-  let nextPageToken = "";
-  let page = 1;
-  if (includeCursor) {
-    const cursorCtx = await resolveCursorContext(requestUrl, incomingHeaders, env);
-    nextPageToken = cursorCtx.nextCursor;
-    page = cursorCtx.page;
-  }
+  const cursorCtx = includeCursor
+    ? await resolveCursorContext(requestUrl, incomingHeaders, env)
+    : {
+        page: 1,
+        sessionId: "",
+        tsMs: Date.now(),
+        nextCursor: "",
+        contentBytes: new Uint8Array(16),
+      };
 
   const headers = new Headers({
     "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "no-store",
   });
-  applyOperationalHeaders(headers, page);
   if (!includeCursor) {
-    headers.set("X-RateLimit-Remaining", "0");
+    headers.set("RateLimit-Remaining", "0");
   }
 
-  return new Response(
-    JSON.stringify({
-      status: "ok",
-      records: [],
-      pagination: {
-        next_page_token: nextPageToken,
-        has_more: false,
-      },
-    }),
+  return finalizeJsonDecoyResponse(
     {
-      status: 200,
-      headers,
+      object: "list",
+      request_timestamp: new Date(cursorCtx.tsMs).toISOString(),
+      limit: 0,
+      has_more: false,
+      next_cursor: cursorCtx.nextCursor,
+      data: [],
+    },
+    headers,
+    cursorCtx,
+    env,
+    {
+      noStore: true,
+      lastModifiedMs: cursorCtx.tsMs,
     }
   );
 }
@@ -2058,10 +2277,15 @@ async function shuntToSandbox(request, sanitizedHeaders, env, shuntReason, incom
       }
     }
     const rawCursor = incomingUrl.searchParams.get("cursor") || "";
+    const routeKey = normalizePaginationPath(incomingUrl.pathname);
     const decodedCursor = rawCursor
-      ? await verifySignedCursor(rawCursor, resolveCursorSecret(env))
+      ? await verifySignedCursor(rawCursor, resolveCursorSecret(env), routeKey)
       : null;
-    applyOperationalHeaders(responseHeaders, decodedCursor ? decodedCursor.page + 1 : 1);
+    applyOperationalHeaders(responseHeaders, {
+      page: decodedCursor ? decodedCursor.page + 1 : 1,
+      env,
+      noStore: false,
+    });
 
     return new Response(sandboxResponse.body, {
       status: 200,
@@ -2264,7 +2488,11 @@ const handleRequest = withOublietteHeaderStripping(
         effectiveEnv,
         ctx
       );
-      return new Response(request.method === "HEAD" ? null : LURE_HTML_BODY, {
+      const lureBrand = resolveDecoyBrandName(
+        extractEffectiveHost(incomingUrl, sanitizedHeaders),
+        effectiveEnv
+      );
+      return new Response(request.method === "HEAD" ? null : buildLureHtmlBody(lureBrand), {
         status: 200,
         headers: {
           "Content-Type": "text/html; charset=utf-8",

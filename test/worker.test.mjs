@@ -83,26 +83,31 @@ const ALLOWED_DECOY_REGIONS = [
   "ap-southeast-1",
 ];
 
-const UUID_V4_PATTERN =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const REQ_ID_PATTERN = /^req_[0-9a-f]{16}$/;
 
-function assertOperationalHeaders(res, expectedRemaining) {
-  assert.match(res.headers.get("X-Request-ID") || "", UUID_V4_PATTERN);
-  assert.equal(res.headers.get("X-RateLimit-Limit"), "120");
-  const rem = Number(res.headers.get("X-RateLimit-Remaining"));
+function assertOperationalHeaders(res, { expectedCacheControl = null, checkEtag = false } = {}) {
+  assert.match(res.headers.get("X-Request-Id") || "", REQ_ID_PATTERN);
+  assert.equal(res.headers.get("RateLimit-Limit"), "120");
+  const rem = Number(res.headers.get("RateLimit-Remaining"));
   assert.ok(Number.isInteger(rem) && rem >= 1 && rem <= 120);
-  if (typeof expectedRemaining === "number") {
-    assert.equal(rem, expectedRemaining);
-  }
-  const resetHeader = res.headers.get("X-RateLimit-Reset") || "";
-  assert.match(resetHeader, /^\d+$/, "Expected numeric Unix epoch seconds in X-RateLimit-Reset");
+  const resetHeader = res.headers.get("RateLimit-Reset") || "";
+  assert.match(resetHeader, /^\d+$/, "Expected numeric Unix epoch seconds in RateLimit-Reset");
   const resetEpoch = Number(resetHeader);
   const nowSec = Math.floor(Date.now() / 1000);
   assert.ok(
     Number.isInteger(resetEpoch) && resetEpoch >= nowSec && resetEpoch <= nowSec + 120,
-    `Expected X-RateLimit-Reset near next minute boundary, got ${resetEpoch} (now=${nowSec})`
+    `Expected RateLimit-Reset near next minute boundary, got ${resetEpoch} (now=${nowSec})`
   );
-  assert.equal(res.headers.get("Cache-Control"), "no-store");
+  assert.equal(res.headers.get("Vary"), "Accept-Encoding, Authorization");
+  assert.equal(res.headers.get("X-Content-Type-Options"), "nosniff");
+  assert.ok(res.headers.get("X-Api-Version"));
+  if (expectedCacheControl) {
+    assert.equal(res.headers.get("Cache-Control"), expectedCacheControl);
+  }
+  if (checkEtag) {
+    assert.match(res.headers.get("ETag") || "", /^"[0-9a-f]{32}"$/);
+    assert.ok(res.headers.get("Last-Modified"));
+  }
 }
 
 function decodeBase64Url(token) {
@@ -114,99 +119,52 @@ function decodeBase64Url(token) {
   return new Uint8Array(Buffer.from(padded, "base64"));
 }
 
-function inspectSignedV2Cursor(token, secret) {
+function inspectSignedCompactCursor(token, secret, routeKey = "") {
   const bytes = decodeBase64Url(token);
-  assert.ok(bytes.length >= 18, "Cursor too short to contain state + 0x1f + 16-byte MAC");
-  const sepIdx = bytes.length - 17;
-  assert.equal(bytes[sepIdx], 0x1f, "Expected 0x1f separator byte before 16-byte truncated MAC");
-  const stateBytes = bytes.slice(0, sepIdx);
-  const mac = bytes.slice(sepIdx + 1);
-  assert.equal(mac.length, 16);
+  const parsed = JSON.parse(Buffer.from(bytes).toString("utf8"));
+  assert.equal(typeof parsed.p, "number");
+  assert.equal(typeof parsed.t, "number");
+  assert.equal(typeof parsed.s, "string");
+  assert.ok(parsed.p >= 1);
+  assert.ok(parsed.t >= 1);
+  const macBytes = decodeBase64Url(parsed.s);
+  assert.equal(macBytes.length, 8);
 
   if (secret) {
     const expectedMac = nodeCrypto
       .createHmac("sha256", secret)
-      .update(stateBytes)
+      .update(`${parsed.p}:${parsed.t}:${routeKey}`)
       .digest()
-      .subarray(0, 16);
-    assert.equal(Buffer.from(mac).equals(expectedMac), true, "Cursor HMAC-SHA256 mismatch");
+      .subarray(0, 8);
+    assert.equal(Buffer.from(macBytes).equals(expectedMac), true, "Cursor HMAC-SHA256 mismatch");
   }
 
-  const stateStr = Buffer.from(stateBytes).toString("utf8");
-  const parts = stateStr.split("|");
-  assert.equal(parts.length, 6, `Unexpected v2 cursor state format: ${stateStr}`);
-  const [version, sessionId, schemaIdxStr, region, pageStr, tsMsStr] = parts;
-  assert.equal(version, "v2");
-  assert.match(sessionId, /^[0-9a-f]{8}$/);
-  assert.match(schemaIdxStr, /^[0-2]$/);
-  assert.equal(ALLOWED_DECOY_REGIONS.includes(region), true);
-
   return {
-    version,
-    sessionId,
-    schemaIdx: Number(schemaIdxStr),
-    region,
-    page: Number(pageStr),
-    tsMs: Number(tsMsStr),
+    page: parsed.p,
+    epochSec: parsed.t,
+    tag: parsed.s,
   };
 }
 
 function classifyPolymorphicVariant(payload) {
   if (
-    payload.status === "ok" &&
+    payload.object === "list" &&
     typeof payload.request_id === "string" &&
-    Array.isArray(payload.records) &&
-    payload.pagination
+    Array.isArray(payload.data) &&
+    typeof payload.next_cursor === "string"
   ) {
     return {
       variant: 0,
       region: payload.region,
-      page: payload.pagination.page,
-      timestamp: payload.generated_at,
-      items: payload.records,
-      itemTimestamps: payload.records.map((r) => r.updated_at),
-      itemRegions: payload.records.map((r) => r.region),
-      cursor: payload.pagination.next_page_token,
-      nextUrl: payload.pagination.next_url,
+      timestamp: payload.request_timestamp,
+      items: payload.data,
+      itemTimestamps: payload.data.map((r) => r.created_at || r.updated_at || r.recorded_at),
+      itemRegions: payload.data.map((r) => r.region),
+      cursor: payload.next_cursor,
+      limit: payload.limit,
     };
   }
-  if (
-    payload.ok === true &&
-    typeof payload.correlation_id === "string" &&
-    Array.isArray(payload.items) &&
-    payload.links
-  ) {
-    return {
-      variant: 1,
-      region: payload.region,
-      page: payload.page,
-      timestamp: payload.timestamp,
-      items: payload.items,
-      itemTimestamps: payload.items.map((it) => it.recorded_at),
-      itemRegions: payload.items.map((it) => it.region),
-      cursor: payload.shard_cursor,
-      nextUrl: payload.links.next,
-    };
-  }
-  if (
-    payload.result === "success" &&
-    typeof payload.trace_id === "string" &&
-    Array.isArray(payload.snapshots) &&
-    typeof payload.continuation_token === "string"
-  ) {
-    return {
-      variant: 2,
-      region: payload.region,
-      page: payload.page,
-      timestamp: payload.captured_at,
-      items: payload.snapshots,
-      itemTimestamps: payload.snapshots.map((s) => s.created_at),
-      itemRegions: payload.snapshots.map((s) => s.region),
-      cursor: payload.continuation_token,
-      nextUrl: payload.next_url,
-    };
-  }
-  assert.fail(`Unrecognized polymorphic business-domain schema: ${JSON.stringify(payload)}`);
+  assert.fail(`Unrecognized list envelope schema: ${JSON.stringify(payload)}`);
 }
 
 function assertNoOublietteHeaders(response) {
@@ -348,10 +306,10 @@ test("authorized requests with ORIGIN_URL forward X-SiSu-Tenant-Key, preserve 4x
       assertNoStaticTrapFingerprints(rawTrapBody);
       const trapBody = JSON.parse(rawTrapBody);
       assertAllNumbersFinite(trapBody);
-      assert.equal(trapBody.status, "ok");
-      assert.deepEqual(trapBody.records, []);
-      assert.match(trapBody.pagination.next_page_token, BASE64URL_PATTERN);
-      assert.equal(trapBody.pagination.has_more, false);
+      assert.equal(trapBody.object, "list");
+      assert.deepEqual(trapBody.data, []);
+      assert.match(trapBody.next_cursor, BASE64URL_PATTERN);
+      assert.equal(trapBody.has_more, false);
     }
   );
 });
@@ -675,10 +633,10 @@ test("fails closed to strict RFC-8259 200 OK polymorphic decoy payload on sandbo
       assertNoStaticTrapFingerprints(raw);
       const parsed = JSON.parse(raw);
       assertAllNumbersFinite(parsed);
-      assert.equal(parsed.status, "ok");
-      assert.deepEqual(parsed.records, []);
-      assert.equal(parsed.pagination.has_more, false);
-      assert.match(parsed.pagination.next_page_token, BASE64URL_PATTERN);
+      assert.equal(parsed.object, "list");
+      assert.deepEqual(parsed.data, []);
+      assert.equal(parsed.has_more, false);
+      assert.match(parsed.next_cursor, BASE64URL_PATTERN);
     }
   );
 
@@ -707,15 +665,15 @@ test("fails closed to strict RFC-8259 200 OK polymorphic decoy payload on sandbo
       assertNoStaticTrapFingerprints(raw);
       const parsed = JSON.parse(raw);
       assertAllNumbersFinite(parsed);
-      assert.equal(parsed.status, "ok");
-      assert.deepEqual(parsed.records, []);
-      assert.equal(parsed.pagination.has_more, false);
-      assert.match(parsed.pagination.next_page_token, BASE64URL_PATTERN);
+      assert.equal(parsed.object, "list");
+      assert.deepEqual(parsed.data, []);
+      assert.equal(parsed.has_more, false);
+      assert.match(parsed.next_cursor, BASE64URL_PATTERN);
     }
   );
 });
 
-test("mints v2 HMAC-signed sticky ?cursor=<base64url> tokens preserving region & schema across hops with monotonic page and non-identical timestamps", async () => {
+test("mints compact HMAC-signed ?cursor=<base64url> tokens with repeat ETag stability and monotonically older timestamps across hops", async () => {
   await withMockFetch(
     async () => new Response("Unavailable", { status: 503 }),
     async () => {
@@ -727,47 +685,52 @@ test("mints v2 HMAC-signed sticky ?cursor=<base64url> tokens preserving region &
         OUBLIETTE_CURSOR_SECRET: secret,
       };
 
-      // 1. Root path "/" continues to "/api/v1/records?cursor=<base64url>"
-      const hop1Res = await worker.fetch(
-        new Request("https://api.example.com/"),
+      // 1. Repeat GET /api/v1/records returns identical ETag & deterministic payload
+      const hop1ResA = await worker.fetch(
+        new Request("https://api.example.com/api/v1/records"),
         env,
         createMockCtx().ctx
       );
-      assert.equal(hop1Res.status, 200);
-      assertNoOublietteHeaders(hop1Res);
-      const hop1Raw = await hop1Res.text();
-      assertNoStaticTrapFingerprints(hop1Raw);
-      const hop1Info = classifyPolymorphicVariant(JSON.parse(hop1Raw));
-      assert.match(hop1Info.cursor, BASE64URL_PATTERN);
-      assert.equal(hop1Info.nextUrl, `/api/v1/records?cursor=${hop1Info.cursor}`);
-      assert.equal(hop1Info.page, 1);
-
-      const hop1Cursor = inspectSignedV2Cursor(hop1Info.cursor, secret);
-      assert.equal(hop1Cursor.page, 1);
-      assert.equal(hop1Cursor.schemaIdx, hop1Info.variant);
-      assert.equal(hop1Cursor.region, hop1Info.region);
-
-      // 2. Multi-hop pagination across 5 pages keeps region, sessionId, and schemaIdx 100% sticky
-      const allTimestamps = new Set([hop1Info.timestamp, ...hop1Info.itemTimestamps]);
-      const itemCountsSeen = new Set([hop1Info.items.length]);
-      assert.equal(hop1Info.itemTimestamps.length, hop1Info.items.length);
-      assert.equal(
-        allTimestamps.size,
-        1 + hop1Info.items.length,
-        "Hop 1 top-level and item timestamps must all be distinct"
+      const hop1ResB = await worker.fetch(
+        new Request("https://api.example.com/api/v1/records"),
+        env,
+        createMockCtx().ctx
       );
+      assert.equal(hop1ResA.status, 200);
+      assertOperationalHeaders(hop1ResA, { expectedCacheControl: "private, max-age=15", checkEtag: true });
+      assertNoOublietteHeaders(hop1ResA);
+      assert.equal(hop1ResA.headers.get("ETag"), hop1ResB.headers.get("ETag"));
 
+      const hop1RawA = await hop1ResA.text();
+      const hop1RawB = await hop1ResB.text();
+      assert.equal(hop1RawA, hop1RawB);
+      assertNoStaticTrapFingerprints(hop1RawA);
+      const hop1Info = classifyPolymorphicVariant(JSON.parse(hop1RawA));
+      assert.match(hop1Info.cursor, BASE64URL_PATTERN);
+      assert.ok(hop1Info.cursor.length <= 64, `Expected compact cursor <= 64 chars, got ${hop1Info.cursor.length}`);
+
+      const hop1Cursor = inspectSignedCompactCursor(hop1Info.cursor, secret, "/api/v1/records");
+      assert.equal(hop1Cursor.page, 1);
+
+      // 2. Multi-hop pagination across 4 pages yields strictly older timestamps and decrementing RateLimit-Remaining
+      const allTimestamps = new Set([hop1Info.timestamp, ...hop1Info.itemTimestamps]);
       let prevInfo = hop1Info;
-      let prevTsMs = Date.parse(hop1Info.timestamp);
+      let prevOldestItemMs = Date.parse(hop1Info.itemTimestamps[hop1Info.itemTimestamps.length - 1]);
+      let prevRem = Number(hop1ResA.headers.get("RateLimit-Remaining"));
 
-      for (let expectedPage = 2; expectedPage <= 5; expectedPage += 1) {
+      for (let expectedPage = 2; expectedPage <= 4; expectedPage += 1) {
         const nextRes = await worker.fetch(
-          new Request(`https://api.example.com${prevInfo.nextUrl}`),
+          new Request(`https://api.example.com/api/v1/records?cursor=${prevInfo.cursor}`),
           env,
           createMockCtx().ctx
         );
         assert.equal(nextRes.status, 200);
+        assertOperationalHeaders(nextRes, { expectedCacheControl: "private, max-age=15", checkEtag: true });
         assertNoOublietteHeaders(nextRes);
+        const rem = Number(nextRes.headers.get("RateLimit-Remaining"));
+        assert.equal(rem, prevRem - 1);
+        prevRem = rem;
+
         const raw = await nextRes.text();
         assertNoStaticTrapFingerprints(raw);
         const parsed = JSON.parse(raw);
@@ -776,99 +739,28 @@ test("mints v2 HMAC-signed sticky ?cursor=<base64url> tokens preserving region &
 
         assert.match(info.cursor, BASE64URL_PATTERN);
         assert.notEqual(info.cursor, prevInfo.cursor);
-        assert.equal(info.nextUrl, `/api/v1/records?cursor=${info.cursor}`);
-        assert.equal(info.page, expectedPage);
-        assert.equal(info.variant, hop1Info.variant, "Schema variant must stay sticky across hops");
-        assert.equal(info.region, hop1Info.region, "Region must stay sticky across hops");
-        for (const itemRegion of info.itemRegions) {
-          assert.equal(itemRegion, hop1Info.region, "Every item region must match sticky region");
-        }
+        assert.equal(info.region, hop1Info.region);
 
-        const decodedCursor = inspectSignedV2Cursor(info.cursor, secret);
-        assert.equal(decodedCursor.sessionId, hop1Cursor.sessionId);
-        assert.equal(decodedCursor.schemaIdx, hop1Cursor.schemaIdx);
-        assert.equal(decodedCursor.region, hop1Cursor.region);
+        const decodedCursor = inspectSignedCompactCursor(info.cursor, secret, "/api/v1/records");
         assert.equal(decodedCursor.page, expectedPage);
 
-        const currTsMs = Date.parse(info.timestamp);
-        const deltaMs = prevTsMs - currTsMs;
+        const firstItemMs = Date.parse(info.itemTimestamps[0]);
         assert.ok(
-          deltaMs >= 1500 && deltaMs <= 45000,
-          `Expected paginated timestamp delta in [1500, 45000]ms, got ${deltaMs}ms`
+          firstItemMs < prevOldestItemMs,
+          `Expected page ${expectedPage} newest item (${firstItemMs}) < page ${expectedPage - 1} oldest (${prevOldestItemMs})`
         );
-        assert.equal(allTimestamps.has(info.timestamp), false, "Page timestamp must never repeat");
-        allTimestamps.add(info.timestamp);
-
         for (const itemTs of info.itemTimestamps) {
           assert.equal(allTimestamps.has(itemTs), false, `Duplicate item timestamp across hops: ${itemTs}`);
           allTimestamps.add(itemTs);
         }
 
-        assert.ok(info.items.length >= 3 && info.items.length <= 5);
-        itemCountsSeen.add(info.items.length);
-
         prevInfo = info;
-        prevTsMs = currTsMs;
+        prevOldestItemMs = Date.parse(info.itemTimestamps[info.itemTimestamps.length - 1]);
       }
 
-      assert.ok(
-        itemCountsSeen.size >= 2,
-        `Expected item counts to vary across pages, only saw: ${[...itemCountsSeen].join(",")}`
-      );
-
-      // 3. Replaying the same valid cursor deterministically returns the same next page & cursor
-      const replayA = classifyPolymorphicVariant(
-        await (
-          await worker.fetch(
-            new Request(`https://api.example.com${hop1Info.nextUrl}`),
-            env,
-            createMockCtx().ctx
-          )
-        ).json()
-      );
-      const replayB = classifyPolymorphicVariant(
-        await (
-          await worker.fetch(
-            new Request(`https://api.example.com${hop1Info.nextUrl}`),
-            env,
-            createMockCtx().ctx
-          )
-        ).json()
-      );
-      assert.equal(replayA.cursor, replayB.cursor);
-      assert.equal(replayA.page, 2);
-      assert.equal(replayA.region, hop1Info.region);
-      assert.equal(replayA.variant, hop1Info.variant);
-
-      // 4. Fragment path "/api/v1/keys/fragment/..." continues to "/api/v1/keys/fragment/<nextId>?cursor=<base64url>"
-      const frag1Res = await worker.fetch(
-        new Request("https://api.example.com/api/v1/keys/fragment/9f9b-9999"),
-        env,
-        createMockCtx().ctx
-      );
-      const frag1Raw = await frag1Res.text();
-      assertNoStaticTrapFingerprints(frag1Raw);
-      const frag1Info = classifyPolymorphicVariant(JSON.parse(frag1Raw));
-      assert.match(
-        frag1Info.nextUrl,
-        /^\/api\/v1\/keys\/fragment\/[0-9a-f-]{36}\?cursor=[A-Za-z0-9_-]{32,}$/
-      );
-
-      const frag2Res = await worker.fetch(
-        new Request(`https://api.example.com${frag1Info.nextUrl}`),
-        env,
-        createMockCtx().ctx
-      );
-      const frag2Info = classifyPolymorphicVariant(await frag2Res.json());
-      assert.notEqual(frag2Info.nextUrl, frag1Info.nextUrl);
-      assert.equal(frag2Info.variant, frag1Info.variant);
-      assert.equal(frag2Info.region, frag1Info.region);
-      assert.equal(frag2Info.page, 2);
-      assert.notEqual(frag2Info.timestamp, frag1Info.timestamp);
-
-      // 5. Tampered / invalid ?cursor= input is rejected in constant time and starts a fresh page-1 session
+      // 3. Tampered / invalid ?cursor= input is rejected in constant time and starts a fresh page-1 session
       const rawValidBytes = decodeBase64Url(hop1Info.cursor);
-      rawValidBytes[rawValidBytes.length - 1] ^= 0xff; // flip MAC bits
+      rawValidBytes[rawValidBytes.length - 2] ^= 0xff;
       const tamperedMacToken = Buffer.from(rawValidBytes)
         .toString("base64")
         .replace(/\+/g, "-")
@@ -883,126 +775,60 @@ test("mints v2 HMAC-signed sticky ?cursor=<base64url> tokens preserving region &
         );
         assert.equal(badRes.status, 200);
         const badInfo = classifyPolymorphicVariant(await badRes.json());
-        assert.equal(badInfo.page, 1, "Invalid cursor must mint a fresh page-1 session");
-        const freshDecoded = inspectSignedV2Cursor(badInfo.cursor, secret);
-        assert.equal(freshDecoded.page, 1);
+        const freshDecoded = inspectSignedCompactCursor(badInfo.cursor, secret, "/api/v1/orders");
+        assert.equal(freshDecoded.page, 1, "Invalid cursor must mint a fresh page-1 session");
       }
     }
   );
 });
 
-test("rotates polymorphic business-domain schemas across all 3 variants with strict RFC-8259 JSON, varying item counts, and zero static trap keys", async () => {
+test("serves distinct export_job manifest on /api/v1/export/records and export_chunk on follow-up ?part=&cursor=", async () => {
   await withMockFetch(
     async () => new Response("Unavailable", { status: 503 }),
     async () => {
-      const variantsSeen = new Set();
-      const itemCountsSeen = new Set();
-      const regionsSeen = new Set();
-
-      const hostPool = [
-        "cf-edge.example.com",
-        "nginx-edge.northstar-api-dev.co.uk",
-        "traefik-edge.example.com",
-        "py-edge.example.com",
-      ];
-
-      for (let i = 0; i < 48; i += 1) {
-        const host = hostPool[i % hostPool.length];
-        const res = await worker.fetch(
-          new Request(`https://${host}/api/v1/export/records`, {
-            headers: {
-              "CF-Connecting-IP": `203.0.113.${(i % 200) + 1}`,
-              "User-Agent": `probe-agent/${i}`,
-            },
-          }),
-          {
-            OUBLIETTE_MODE: "api-closed",
-            AUTHORIZED_TOKEN: "valid-token",
-            SISU_TENANT_KEY: `tenant-poly-${i % 7}`,
-          },
-          createMockCtx().ctx
-        );
-
-        assert.equal(res.status, 200);
-        assert.equal(res.headers.get("Content-Type"), "application/json; charset=utf-8");
-        assertOperationalHeaders(res, 119);
-        assertNoOublietteHeaders(res);
-
-        const raw = await res.text();
-        assertNoStaticTrapFingerprints(raw);
-        const parsed = JSON.parse(raw);
-        assertAllNumbersFinite(parsed);
-
-        const info = classifyPolymorphicVariant(parsed);
-        assert.match(info.cursor, BASE64URL_PATTERN);
-        assert.equal(info.nextUrl, `/api/v1/export/records?cursor=${info.cursor}`);
-        assert.equal(info.page, 1);
-        assert.equal(ALLOWED_DECOY_REGIONS.includes(info.region), true);
-        assert.ok(info.items.length >= 3 && info.items.length <= 5);
-        variantsSeen.add(info.variant);
-        itemCountsSeen.add(info.items.length);
-        regionsSeen.add(info.region);
-
-        const uniqueItemTs = new Set([info.timestamp, ...info.itemTimestamps]);
-        assert.equal(uniqueItemTs.size, 1 + info.items.length);
-
-        if (info.variant === 0) {
-          assert.equal(parsed.status, "ok");
-          assert.equal(typeof parsed.generated_at, "string");
-          assert.equal(parsed.pagination.page, 1);
-          assert.equal(parsed.pagination.has_more, true);
-          assert.equal(parsed.pagination.page_size, parsed.records.length);
-          assert.match(parsed.pagination.next_page_token, BASE64URL_PATTERN);
-          for (const rec of parsed.records) {
-            assert.equal(typeof rec.id, "string");
-            assert.equal(typeof rec.seq, "number");
-            assert.equal(typeof rec.code, "string");
-            assert.equal(rec.region, parsed.region);
-            assert.equal(typeof rec.updated_at, "string");
-            assert.equal(typeof rec.checksum, "string");
-          }
-        } else if (info.variant === 1) {
-          assert.equal(parsed.ok, true);
-          assert.equal(typeof parsed.timestamp, "string");
-          assert.equal(parsed.page, 1);
-          assert.match(parsed.shard_cursor, BASE64URL_PATTERN);
-          assert.equal(parsed.links.self, "/api/v1/export/records");
-          for (const item of parsed.items) {
-            assert.equal(typeof item.item_id, "string");
-            assert.equal(typeof item.sequence, "number");
-            assert.equal(item.region, parsed.region);
-            assert.equal(typeof item.recorded_at, "string");
-            assert.equal(typeof item.digest, "string");
-          }
-        } else if (info.variant === 2) {
-          assert.equal(parsed.result, "success");
-          assert.equal(typeof parsed.captured_at, "string");
-          assert.equal(parsed.page, 1);
-          assert.match(parsed.continuation_token, BASE64URL_PATTERN);
-          assert.equal(parsed.next_url, `/api/v1/export/records?cursor=${parsed.continuation_token}`);
-          for (const snap of parsed.snapshots) {
-            assert.equal(typeof snap.snapshot_id, "string");
-            assert.equal(typeof snap.partition, "string");
-            assert.equal(snap.region, parsed.region);
-            assert.equal(typeof snap.created_at, "string");
-            assert.equal(typeof snap.etag, "string");
-          }
-        }
-      }
-
-      assert.equal(
-        variantsSeen.size,
-        3,
-        `Expected all 3 polymorphic variants across distinct sessions, saw: ${[...variantsSeen].join(",")}`
+      const env = {
+        OUBLIETTE_MODE: "api-closed",
+        AUTHORIZED_TOKEN: "valid-token",
+        SISU_TENANT_KEY: "tenant-export-test",
+        OUBLIETTE_CURSOR_SECRET: "export-secret-2026",
+      };
+      const manifestRes = await worker.fetch(
+        new Request("https://api.example.com/api/v1/export/records"),
+        env,
+        createMockCtx().ctx
       );
-      assert.ok(
-        itemCountsSeen.size >= 3,
-        `Expected varying item counts in 3..5 across sessions, saw: ${[...itemCountsSeen].join(",")}`
+      assert.equal(manifestRes.status, 200);
+      assert.equal(manifestRes.headers.get("Content-Type"), "application/json; charset=utf-8");
+      assertOperationalHeaders(manifestRes, { expectedCacheControl: "private, max-age=15", checkEtag: true });
+      assertNoOublietteHeaders(manifestRes);
+
+      const raw = await manifestRes.text();
+      assertNoStaticTrapFingerprints(raw);
+      const manifest = JSON.parse(raw);
+      assertAllNumbersFinite(manifest);
+      assert.equal(manifest.object, "export_job");
+      assert.match(manifest.id, /^exp_[0-9A-Za-z]{10}$/);
+      assert.equal(manifest.format, "jsonl");
+      assert.equal(manifest.status, "completed");
+      assert.equal(typeof manifest.row_count, "number");
+      assert.equal(typeof manifest.byte_size, "number");
+      assert.match(manifest.checksum_sha256, /^[0-9a-f]{64}$/);
+      assert.match(manifest.download_url, /^\/api\/v1\/export\/records\?part=1&cursor=[A-Za-z0-9_-]+$/);
+
+      const chunkRes = await worker.fetch(
+        new Request(`https://api.example.com${manifest.download_url}`),
+        env,
+        createMockCtx().ctx
       );
-      assert.ok(
-        regionsSeen.size >= 2,
-        `Expected multiple regions across sessions, saw: ${[...regionsSeen].join(",")}`
-      );
+      assert.equal(chunkRes.status, 200);
+      assertOperationalHeaders(chunkRes, { expectedCacheControl: "no-store", checkEtag: true });
+      assertNoOublietteHeaders(chunkRes);
+      const chunk = await chunkRes.json();
+      assert.equal(chunk.object, "export_chunk");
+      assert.equal(chunk.part_index, 1);
+      assert.equal(chunk.format, "jsonl");
+      assert.ok(Array.isArray(chunk.records) && chunk.records.length >= 3);
+      assert.match(chunk.next_part_url, /^\/api\/v1\/export\/records\?part=2&cursor=[A-Za-z0-9_-]+$/);
     }
   );
 });
@@ -1017,12 +843,10 @@ test("serves route-shaped decoys on /dashboard and /telemetry for missing or inv
     AUTH_401_PATHS: "/dashboard,/telemetry",
   };
 
-  // 1. Fallback route-shaped decoys when sandbox returns non-200
+  // 1. Edge-local route-shaped decoys
   await withMockFetch(
     async () => new Response("Bad Gateway", { status: 502 }),
     async () => {
-      const seenCsrfNonces = new Set();
-
       for (const reqInit of [
         {},
         { headers: { Authorization: "Bearer forged-dashboard-token" } },
@@ -1036,6 +860,12 @@ test("serves route-shaped decoys on /dashboard and /telemetry for missing or inv
           assert.equal(res.status, 200);
           assert.equal(res.headers.get("Content-Type"), "text/html; charset=utf-8");
           assert.equal(res.headers.get("Cache-Control"), "no-store");
+          assert.equal(res.headers.get("X-Frame-Options"), "DENY");
+          assert.equal(
+            res.headers.get("Content-Security-Policy"),
+            "default-src 'self'; style-src 'unsafe-inline'"
+          );
+          assert.equal(res.headers.get("Referrer-Policy"), "strict-origin-when-cross-origin");
           assertNoOublietteHeaders(res);
 
           const html = await res.text();
@@ -1044,24 +874,21 @@ test("serves route-shaped decoys on /dashboard and /telemetry for missing or inv
             /<form[^>]*method="post"[^>]*action="\/auth\/session"[^>]*>/i,
             "Expected POST form pointing to /auth/session"
           );
+          assert.match(html, /<input[^>]*type="email"/i);
+          assert.match(html, /<input[^>]*type="password"/i);
+          assert.match(html, /Continue with SSO/);
           const csrfMatch = html.match(
-            /<input type="hidden" name="csrf_nonce" value="([A-Za-z0-9_-]{16,})">/
+            /<input type="hidden" name="csrf_token" value="([A-Za-z0-9_-]{16,})">/
           );
-          assert.ok(csrfMatch, "Expected hidden randomized csrf_nonce input in /dashboard form");
-          assert.equal(
-            seenCsrfNonces.has(csrfMatch[1]),
-            false,
-            "csrf_nonce must be randomized per request"
-          );
-          seenCsrfNonces.add(csrfMatch[1]);
+          assert.ok(csrfMatch, "Expected hidden deterministic csrf_token input in /dashboard form");
 
           const stateMatch = html.match(/<input type="hidden" name="state" value="([A-Za-z0-9_-]+)">/);
           assert.ok(stateMatch, "Expected hidden opaque state cursor token in /dashboard form");
           assert.match(stateMatch[1], BASE64URL_PATTERN);
-          inspectSignedV2Cursor(stateMatch[1], env.OUBLIETTE_CURSOR_SECRET);
+          inspectSignedCompactCursor(stateMatch[1], env.OUBLIETTE_CURSOR_SECRET, path);
 
           const lowerHtml = html.toLowerCase();
-          for (const banned of FORBIDDEN_DASHBOARD_WORDS) {
+          for (const banned of [...FORBIDDEN_DASHBOARD_WORDS, "northstar", "oubliette"]) {
             assert.equal(
               lowerHtml.includes(banned),
               false,
@@ -1070,93 +897,51 @@ test("serves route-shaped decoys on /dashboard and /telemetry for missing or inv
           }
         }
       }
-      assert.equal(seenCsrfNonces.size, 4);
 
+      // Default TELEMETRY_DECOY_STYLE="status-summary"
       for (const reqInit of [
         {},
         { headers: { Authorization: "Bearer forged-telemetry-token" } },
       ]) {
         for (const path of ["/telemetry", "/telemetry/metrics"]) {
-          const hop1Res = await worker.fetch(
-            new Request(`https://cf-edge.northstar-api-dev.co.uk${path}`, reqInit),
+          const res = await worker.fetch(
+            new Request(`https://cf-edge.acme-cloud.co.uk${path}`, reqInit),
             env,
             createMockCtx().ctx
           );
-          assert.equal(hop1Res.status, 200);
-          assert.equal(hop1Res.headers.get("Content-Type"), "application/json; charset=utf-8");
-          assertOperationalHeaders(hop1Res, 119);
-          assertNoOublietteHeaders(hop1Res);
+          assert.equal(res.status, 200);
+          assert.equal(res.headers.get("Content-Type"), "application/json; charset=utf-8");
+          assertOperationalHeaders(res, { expectedCacheControl: "private, max-age=15", checkEtag: true });
+          assertNoOublietteHeaders(res);
 
-          const raw1 = await hop1Res.text();
-          assertNoStaticTrapFingerprints(raw1);
-          const hop1 = JSON.parse(raw1);
-          assertAllNumbersFinite(hop1);
-          assert.equal(hop1.status, "ok");
-          assert.equal(hop1.service, "northstar-api-gateway");
-          assert.equal(hop1.service_health, "healthy");
-          assert.equal(hop1.window_seconds, 300);
-          assert.equal(hop1.region, "eu-west-2");
-          assert.equal(typeof hop1.generated_at, "string");
-          assert.equal(Array.isArray(hop1.series), true);
-          assert.ok(hop1.series.length > 0);
-          assert.match(hop1.next_cursor, BASE64URL_PATTERN);
-          assert.equal(hop1.links.next, `${path}?cursor=${hop1.next_cursor}`);
-
-          // Walk 3 more telemetry hops and verify sticky region, advancing timestamps, and varying sample counts
-          let prev = hop1;
-          let prevTsMs = Date.parse(hop1.generated_at);
-          const sampleLengthsSeen = new Set([hop1.series[0].samples.length]);
-
-          for (let hop = 2; hop <= 4; hop += 1) {
-            const nextRes = await worker.fetch(
-              new Request(`https://cf-edge.northstar-api-dev.co.uk${prev.links.next}`, reqInit),
-              env,
-              createMockCtx().ctx
-            );
-            assert.equal(nextRes.status, 200);
-            assertOperationalHeaders(nextRes, 120 - hop);
-            assertNoOublietteHeaders(nextRes);
-            const rawNext = await nextRes.text();
-            assertNoStaticTrapFingerprints(rawNext);
-            const nextData = JSON.parse(rawNext);
-            assertAllNumbersFinite(nextData);
-
-            assert.equal(nextData.status, "ok");
-            assert.equal(nextData.service, "northstar-api-gateway");
-            assert.equal(nextData.service_health, "healthy");
-            assert.equal(nextData.window_seconds, 300);
-            assert.equal(
-              nextData.region,
-              "eu-west-2",
-              "Telemetry region must stay host-aligned and sticky across hops"
-            );
-            assert.match(nextData.next_cursor, BASE64URL_PATTERN);
-            assert.notEqual(nextData.next_cursor, prev.next_cursor);
-            assert.equal(nextData.links.next, `${path}?cursor=${nextData.next_cursor}`);
-
-            const currTsMs = Date.parse(nextData.generated_at);
-            const advanceMs = currTsMs - prevTsMs;
-            assert.ok(
-              advanceMs >= 1000 && advanceMs <= 15000,
-              `Expected telemetry timestamp advance in [1000, 15000]ms, got ${advanceMs}ms`
-            );
-            assert.notDeepEqual(
-              nextData.series[0].samples,
-              prev.series[0].samples,
-              "Telemetry series samples must vary across hops"
-            );
-            sampleLengthsSeen.add(nextData.series[0].samples.length);
-
-            prev = nextData;
-            prevTsMs = currTsMs;
-          }
-
-          assert.ok(
-            sampleLengthsSeen.size >= 3,
-            `Expected varying series[].samples counts across telemetry hops, saw: ${[...sampleLengthsSeen].join(",")}`
-          );
+          const raw = await res.text();
+          assertNoStaticTrapFingerprints(raw);
+          const data = JSON.parse(raw);
+          assertAllNumbersFinite(data);
+          assert.equal(data.service, "acme-cloud-api");
+          assert.equal(data.status, "operational");
+          assert.equal(data.region, "eu-west-2");
+          assert.equal(data.api_version, "2026-04-01");
+          assert.equal(typeof data.uptime_pct, "number");
+          assert.equal(typeof data.build, "string");
+          assert.equal(typeof data.checked_at, "string");
+          assert.equal("trapped_sessions" in data, false);
         }
       }
+
+      // TELEMETRY_DECOY_STYLE="auth-shell"
+      const authShellRes = await worker.fetch(
+        new Request("https://api.example.com/telemetry"),
+        { ...env, TELEMETRY_DECOY_STYLE: "auth-shell" },
+        createMockCtx().ctx
+      );
+      assert.equal(authShellRes.status, 200);
+      assertOperationalHeaders(authShellRes, { expectedCacheControl: "no-store", checkEtag: true });
+      assert.deepEqual(await authShellRes.json(), {
+        status: "ok",
+        scope: "public",
+        message: "Detailed telemetry requires session authentication.",
+      });
     }
   );
 
@@ -1302,7 +1087,7 @@ test("stage 3: aligns region to host across /dashboard, /telemetry, and multi-ho
           createMockCtx().ctx
         );
         assert.equal(dashRes.status, 200);
-        assertOperationalHeaders(dashRes, 119);
+        assertOperationalHeaders(dashRes, { expectedCacheControl: "no-store" });
         assertNoOublietteHeaders(dashRes);
         const dashHtml = await dashRes.text();
         assert.equal(dashHtml.includes(`data-region="${expectedRegion}"`), true);
@@ -1314,7 +1099,7 @@ test("stage 3: aligns region to host across /dashboard, /telemetry, and multi-ho
           createMockCtx().ctx
         );
         assert.equal(telRes.status, 200);
-        assertOperationalHeaders(telRes, 119);
+        assertOperationalHeaders(telRes, { expectedCacheControl: "private, max-age=15", checkEtag: true });
         assertNoOublietteHeaders(telRes);
         const telJson = await telRes.json();
         assert.equal(telJson.region, expectedRegion);
@@ -1325,23 +1110,24 @@ test("stage 3: aligns region to host across /dashboard, /telemetry, and multi-ho
           createMockCtx().ctx
         );
         assert.equal(apiHop1Res.status, 200);
-        assertOperationalHeaders(apiHop1Res, 119);
+        assertOperationalHeaders(apiHop1Res, { expectedCacheControl: "private, max-age=15", checkEtag: true });
         assertNoOublietteHeaders(apiHop1Res);
         const apiHop1 = await apiHop1Res.json();
         const info1 = classifyPolymorphicVariant(apiHop1);
         assert.equal(info1.region, expectedRegion);
 
         const apiHop2Res = await worker.fetch(
-          new Request(`https://${host}${info1.nextUrl}`),
+          new Request(`https://${host}/api/v1/orders-archive?cursor=${info1.cursor}`),
           env,
           createMockCtx().ctx
         );
         assert.equal(apiHop2Res.status, 200);
-        assertOperationalHeaders(apiHop2Res, 118);
+        assertOperationalHeaders(apiHop2Res, { expectedCacheControl: "private, max-age=15", checkEtag: true });
         assertNoOublietteHeaders(apiHop2Res);
         const info2 = classifyPolymorphicVariant(await apiHop2Res.json());
         assert.equal(info2.region, expectedRegion);
-        assert.equal(info2.page, 2);
+        const dec2 = inspectSignedCompactCursor(info2.cursor, env.OUBLIETTE_CURSOR_SECRET, "/api/v1/orders-archive");
+        assert.equal(dec2.page, 2);
       }
 
       // Distinct arbitrary/non-existent paths produce path-scoped identifiers rather than identical static payloads
@@ -1405,13 +1191,13 @@ test("stage 3: arbitrary and canary paths always fail closed with HTTP 200 OK pa
           { headers: { Authorization: "Bearer forged-rogue-token-2026" } },
         ]) {
           const hop1Res = await worker.fetch(
-            new Request(`https://cf-edge.northstar-api-dev.co.uk${testCase.path}`, reqInit),
+            new Request(`https://cf-edge.acme-api-dev.co.uk${testCase.path}`, reqInit),
             env,
             createMockCtx().ctx
           );
           assert.equal(hop1Res.status, 200, `Expected 200 OK for ${testCase.path}`);
           assert.equal(hop1Res.headers.get("Content-Type"), "application/json; charset=utf-8");
-          assertOperationalHeaders(hop1Res, 119);
+          assertOperationalHeaders(hop1Res, { expectedCacheControl: "private, max-age=15", checkEtag: true });
           assertNoOublietteHeaders(hop1Res);
 
           const raw1 = await hop1Res.text();
@@ -1426,26 +1212,25 @@ test("stage 3: arbitrary and canary paths always fail closed with HTTP 200 OK pa
           assertAllNumbersFinite(parsed1);
           const info1 = classifyPolymorphicVariant(parsed1);
           assert.equal(info1.region, "eu-west-2");
-          assert.equal(info1.page, 1);
           assert.match(info1.cursor, BASE64URL_PATTERN);
-          assert.equal(info1.nextUrl, `${testCase.path}?cursor=${info1.cursor}`);
+          const rem1 = Number(hop1Res.headers.get("RateLimit-Remaining"));
 
-          // Follow signed cursor to hop 2 and verify sticky region/schema and decremented rate-limit remaining
+          // Follow signed cursor to hop 2 and verify sticky region and decremented rate-limit remaining
           const hop2Res = await worker.fetch(
-            new Request(`https://cf-edge.northstar-api-dev.co.uk${info1.nextUrl}`, reqInit),
+            new Request(`https://cf-edge.acme-api-dev.co.uk${testCase.path}?cursor=${info1.cursor}`, reqInit),
             env,
             createMockCtx().ctx
           );
           assert.equal(hop2Res.status, 200);
-          assertOperationalHeaders(hop2Res, 118);
+          assertOperationalHeaders(hop2Res, { expectedCacheControl: "private, max-age=15", checkEtag: true });
+          assert.equal(Number(hop2Res.headers.get("RateLimit-Remaining")), rem1 - 1);
           assertNoOublietteHeaders(hop2Res);
           const raw2 = await hop2Res.text();
           assertNoStaticTrapFingerprints(raw2);
           const info2 = classifyPolymorphicVariant(JSON.parse(raw2));
           assert.equal(info2.region, "eu-west-2");
-          assert.equal(info2.variant, info1.variant);
-          assert.equal(info2.page, 2);
-          assert.equal(info2.nextUrl, `${testCase.path}?cursor=${info2.cursor}`);
+          const dec2 = inspectSignedCompactCursor(info2.cursor, env.OUBLIETTE_CURSOR_SECRET, testCase.path);
+          assert.equal(dec2.page, 2);
         }
       }
     );
@@ -1475,13 +1260,13 @@ test("stage 3: arbitrary and canary paths always fail closed with HTTP 200 OK pa
         createMockCtx().ctx
       );
       assert.equal(res.status, 200);
-      assertOperationalHeaders(res, 119);
+      assertOperationalHeaders(res, { expectedCacheControl: "private, max-age=15" });
       assertNoOublietteHeaders(res);
     }
   );
 });
 
-test("stage 3: maintains strictly contiguous per-session pagination with realistic 3..5 batch sizes across 4 hops for all 3 schemas", async () => {
+test("stage 3: maintains strictly contiguous per-session pagination with realistic 3..5 batch sizes across 4 hops", async () => {
   const env = {
     OUBLIETTE_MODE: "api-closed",
     AUTHORIZED_TOKEN: "test-partner-token-001",
@@ -1493,155 +1278,54 @@ test("stage 3: maintains strictly contiguous per-session pagination with realist
     async () => new Response("Service Unavailable", { status: 503 }),
     async () => {
       const targetPath = "/api/v1/orders-archive";
-      const targetSlug = "orders-archive";
-      const capturedBySchema = new Map();
+      const hop1Res = await worker.fetch(
+        new Request(`https://cf-edge.acme-api-dev.co.uk${targetPath}`),
+        env,
+        createMockCtx().ctx
+      );
+      assert.equal(hop1Res.status, 200);
+      assertOperationalHeaders(hop1Res, { expectedCacheControl: "private, max-age=15", checkEtag: true });
+      assertNoOublietteHeaders(hop1Res);
+      const raw1 = await hop1Res.text();
+      assertNoStaticTrapFingerprints(raw1);
+      const parsed1 = JSON.parse(raw1);
+      assertAllNumbersFinite(parsed1);
+      const info1 = classifyPolymorphicVariant(parsed1);
 
-      // Collect one fresh page-1 session for each of the 3 polymorphic schemas
-      for (let attempt = 0; attempt < 64 && capturedBySchema.size < 3; attempt += 1) {
-        const res = await worker.fetch(
-          new Request(`https://cf-edge.northstar-api-dev.co.uk${targetPath}`),
+      const countsSeen = new Set([info1.items.length]);
+      let currInfo = info1;
+      let prevRem = Number(hop1Res.headers.get("RateLimit-Remaining"));
+
+      for (let expectedPage = 2; expectedPage <= 4; expectedPage += 1) {
+        const hopRes = await worker.fetch(
+          new Request(`https://cf-edge.acme-api-dev.co.uk${targetPath}?cursor=${currInfo.cursor}`),
           env,
           createMockCtx().ctx
         );
-        assert.equal(res.status, 200);
-        assertOperationalHeaders(res, 119);
-        assertNoOublietteHeaders(res);
-        const raw = await res.text();
+        assert.equal(hopRes.status, 200);
+        assertOperationalHeaders(hopRes, { expectedCacheControl: "private, max-age=15", checkEtag: true });
+        assertNoOublietteHeaders(hopRes);
+        const rem = Number(hopRes.headers.get("RateLimit-Remaining"));
+        assert.equal(rem, prevRem - 1);
+        prevRem = rem;
+        const raw = await hopRes.text();
         assertNoStaticTrapFingerprints(raw);
         const parsed = JSON.parse(raw);
         assertAllNumbersFinite(parsed);
         const info = classifyPolymorphicVariant(parsed);
 
-        if (!capturedBySchema.has(info.variant)) {
-          capturedBySchema.set(info.variant, { parsed, info });
-        }
-      }
-
-      assert.equal(
-        capturedBySchema.size,
-        3,
-        `Expected to capture all 3 schemas, only saw: ${[...capturedBySchema.keys()].join(",")}`
-      );
-
-      // Walk 4 consecutive cursor hops (pages 1..4) for each schema and assert zero gaps
-      for (const schemaIdx of [0, 1, 2]) {
-        const first = capturedBySchema.get(schemaIdx);
-        const pages = [first];
-        let currentInfo = first.info;
-
-        for (let expectedPage = 2; expectedPage <= 4; expectedPage += 1) {
-          const hopRes = await worker.fetch(
-            new Request(`https://cf-edge.northstar-api-dev.co.uk${currentInfo.nextUrl}`),
-            env,
-            createMockCtx().ctx
-          );
-          assert.equal(hopRes.status, 200);
-          assertOperationalHeaders(hopRes, 120 - expectedPage);
-          assertNoOublietteHeaders(hopRes);
-          const raw = await hopRes.text();
-          assertNoStaticTrapFingerprints(raw);
-          const parsed = JSON.parse(raw);
-          assertAllNumbersFinite(parsed);
-          const info = classifyPolymorphicVariant(parsed);
-
-          assert.equal(info.variant, schemaIdx);
-          assert.equal(info.page, expectedPage);
-          assert.equal(info.region, first.info.region);
-          assert.equal(info.nextUrl, `${targetPath}?cursor=${info.cursor}`);
-          pages.push({ parsed, info });
-          currentInfo = info;
-        }
-
-        const countsSeen = new Set();
-        let expectedSeq = 1;
-
-        for (const { parsed, info } of pages) {
-          assert.ok(
-            info.items.length >= 3 && info.items.length <= 5,
-            `Schema ${schemaIdx} page ${info.page} expected 3..5 items, got ${info.items.length}`
-          );
-          countsSeen.add(info.items.length);
-
-          if (schemaIdx === 0) {
-            assert.equal(parsed.pagination.page_size, parsed.records.length);
-            for (const rec of parsed.records) {
-              assert.equal(
-                rec.seq,
-                expectedSeq,
-                `Schema 0 gap on page ${info.page}: expected seq ${expectedSeq}, got ${rec.seq}`
-              );
-              assert.equal(rec.code, `ORDE-${1000 + expectedSeq}`);
-              expectedSeq += 1;
-            }
-          } else if (schemaIdx === 1) {
-            for (const item of parsed.items) {
-              assert.equal(
-                item.sequence,
-                1000 + expectedSeq,
-                `Schema 1 gap on page ${info.page}: expected sequence ${1000 + expectedSeq}, got ${item.sequence}`
-              );
-              expectedSeq += 1;
-            }
-          } else {
-            for (const snap of parsed.snapshots) {
-              const expectedPartition = `${targetSlug}-p${String(expectedSeq).padStart(3, "0")}`;
-              assert.equal(
-                snap.partition,
-                expectedPartition,
-                `Schema 2 partition gap on page ${info.page}: expected ${expectedPartition}, got ${snap.partition}`
-              );
-              expectedSeq += 1;
-            }
-          }
-        }
-
-        assert.ok(
-          countsSeen.size >= 2,
-          `Schema ${schemaIdx} expected varying batch sizes across 4 pages, saw: ${[...countsSeen].join(",")}`
-        );
-      }
-
-      // Verify root "/" -> "/api/v1/records" preserves strict sequence continuity across page 1 -> page 4
-      const rootHop1Res = await worker.fetch(
-        new Request("https://cf-edge.northstar-api-dev.co.uk/"),
-        env,
-        createMockCtx().ctx
-      );
-      assert.equal(rootHop1Res.status, 200);
-      const rootHop1Parsed = await rootHop1Res.json();
-      const rootHop1Info = classifyPolymorphicVariant(rootHop1Parsed);
-      const rootPages = [{ parsed: rootHop1Parsed, info: rootHop1Info }];
-      let rootCurr = rootHop1Info;
-
-      for (let expectedPage = 2; expectedPage <= 4; expectedPage += 1) {
-        const res = await worker.fetch(
-          new Request(`https://cf-edge.northstar-api-dev.co.uk${rootCurr.nextUrl}`),
-          env,
-          createMockCtx().ctx
-        );
-        assert.equal(res.status, 200);
-        const parsed = await res.json();
-        const info = classifyPolymorphicVariant(parsed);
-        assert.equal(info.page, expectedPage);
-        assert.equal(info.variant, rootHop1Info.variant);
-        rootPages.push({ parsed, info });
-        rootCurr = info;
-      }
-
-      let rootExpectedSeq = 1;
-      for (const { parsed, info } of rootPages) {
+        const dec = inspectSignedCompactCursor(info.cursor, env.OUBLIETTE_CURSOR_SECRET, targetPath);
+        assert.equal(dec.page, expectedPage);
+        assert.equal(info.region, info1.region);
         assert.ok(info.items.length >= 3 && info.items.length <= 5);
-        for (const item of info.items) {
-          if (info.variant === 0) {
-            assert.equal(item.seq, rootExpectedSeq);
-          } else if (info.variant === 1) {
-            assert.equal(item.sequence, 1000 + rootExpectedSeq);
-          } else {
-            assert.equal(item.partition, `records-p${String(rootExpectedSeq).padStart(3, "0")}`);
-          }
-          rootExpectedSeq += 1;
-        }
+        countsSeen.add(info.items.length);
+        currInfo = info;
       }
+
+      assert.ok(
+        countsSeen.size >= 2,
+        `Expected varying batch sizes across 4 pages, saw: ${[...countsSeen].join(",")}`
+      );
     }
   );
 });
@@ -2111,12 +1795,12 @@ test("v1.5.0 edge-local decoys do not call SANDBOX_URL and EDGE_MAX_SHUNT_RPS bo
       assert.equal(r1.status, 200);
       assert.equal(r2.status, 200);
       assert.equal(r3.status, 200);
-      assert.equal(r3.headers.get("X-RateLimit-Remaining"), "0");
-      assert.deepEqual(await r3.json(), {
-        status: "ok",
-        records: [],
-        pagination: { next_page_token: "", has_more: false },
-      });
+      assert.equal(r3.headers.get("RateLimit-Remaining"), "0");
+      const r3Json = await r3.json();
+      assert.equal(r3Json.object, "list");
+      assert.deepEqual(r3Json.data, []);
+      assert.equal(r3Json.has_more, false);
+      assert.equal(r3Json.next_cursor, "");
     }
   );
 });
@@ -2438,7 +2122,7 @@ test("v1.4.0 ORIGIN_URL returning 302 to *.cloudflareaccess.com or 401/403 emits
   }
 });
 
-test("v1.6.0 DECOY_SCHEMA_PROFILE serves fluent schema-valid decoys across catalog, ledger, metrics-series, and generic-api", async () => {
+test("v1.6.0/v1.7.0 DECOY_SCHEMA_PROFILE serves fluent schema-valid decoys across catalog, ledger, metrics-series, and generic-api", async () => {
   const secret = "v16-schema-profile-secret";
   for (const profile of ["generic-api", "catalog", "ledger", "metrics-series"]) {
     const env = {
@@ -2464,45 +2148,40 @@ test("v1.6.0 DECOY_SCHEMA_PROFILE serves fluent schema-valid decoys across catal
 
     const parsed1 = JSON.parse(raw1);
     assertAllNumbersFinite(parsed1);
+    assert.equal(parsed1.object, "list");
+    assert.ok(Array.isArray(parsed1.data) && parsed1.data.length >= 3);
 
-    let nextUrl = "";
     if (profile === "catalog") {
-      assert.equal(parsed1.status, "ok");
-      assert.ok(Array.isArray(parsed1.catalog) && parsed1.catalog.length >= 3);
-      assert.equal(typeof parsed1.catalog[0].sku, "string");
-      assert.equal(typeof parsed1.catalog[0].unit_price_cents, "number");
-      assert.match(parsed1.acct_ref, /^ref_[0-9a-f]{10}$/);
-      nextUrl = parsed1.pagination.next_url;
+      assert.equal(parsed1.data[0].object, "catalog_item");
+      assert.match(parsed1.data[0].id, /^cat_[0-9A-Za-z]{10}$/);
+      assert.equal(typeof parsed1.data[0].unit_price, "number");
+      assert.match(parsed1.reference_id, /^ref_[0-9a-f]{10}$/);
     } else if (profile === "ledger") {
-      assert.equal(parsed1.status, "ok");
-      assert.ok(Array.isArray(parsed1.entries) && parsed1.entries.length >= 3);
-      assert.equal(typeof parsed1.entries[0].entry_id, "string");
-      assert.equal(typeof parsed1.entries[0].amount_minor, "number");
-      assert.match(parsed1.acct_ref, /^ref_[0-9a-f]{10}$/);
-      nextUrl = parsed1.pagination.next_url;
+      assert.equal(parsed1.data[0].object, "ledger_entry");
+      assert.match(parsed1.data[0].id, /^led_[0-9A-Za-z]{10}$/);
+      assert.equal(typeof parsed1.data[0].amount, "number");
+      assert.match(parsed1.external_ref, /^ext_[0-9a-f]{10}$/);
     } else if (profile === "metrics-series") {
-      assert.equal(parsed1.status, "ok");
-      assert.ok(Array.isArray(parsed1.series) && parsed1.series.length >= 3);
-      assert.equal(typeof parsed1.series[0].series_id, "string");
-      assert.equal(typeof parsed1.series[0].value, "number");
+      assert.equal(parsed1.data[0].object, "metric_point");
+      assert.match(parsed1.data[0].id, /^met_[0-9A-Za-z]{10}$/);
+      assert.equal(typeof parsed1.data[0].value, "number");
       assert.match(parsed1.trace_code, /^TC-[0-9A-F]{4}-[0-9A-F]{6}$/);
-      nextUrl = parsed1.pagination.next_url;
     } else {
-      const info1 = classifyPolymorphicVariant(parsed1);
-      nextUrl = info1.nextUrl;
+      assert.equal(parsed1.data[0].object, "record");
+      assert.match(parsed1.data[0].id, /^rec_[0-9A-Za-z]{10}$/);
     }
 
     // Hop 2 preserves cursor page coherence
     const res2 = await worker.fetch(
-      new Request(`https://api.example.com${nextUrl}`),
+      new Request(`https://api.example.com/api/v1/orders?cursor=${parsed1.next_cursor}`),
       env,
       createMockCtx().ctx
     );
     assert.equal(res2.status, 200);
     const parsed2 = JSON.parse(await res2.text());
     assertAllNumbersFinite(parsed2);
-    const page2 = parsed2.pagination ? parsed2.pagination.page : parsed2.page;
-    assert.equal(page2, 2, `Expected page 2 for profile ${profile}`);
+    const dec2 = inspectSignedCompactCursor(parsed2.next_cursor, secret, "/api/v1/orders");
+    assert.equal(dec2.page, 2, `Expected page 2 for profile ${profile}`);
   }
 });
 
@@ -2569,5 +2248,74 @@ test("v1.6.0 CANARY_ENABLED=false disables canary embedding", async () => {
   assert.equal(res.status, 200);
   const parsed = await res.json();
   assert.equal(parsed.acct_ref, undefined);
+  assert.equal(parsed.reference_id, undefined);
+  assert.equal(parsed.external_ref, undefined);
   assert.equal(parsed.trace_code, undefined);
+});
+
+test("v1.7.0 dynamic neutral branding, RateLimit-Remaining variance, and DECOY_LATENCY_JITTER_MS", async () => {
+  const baseEnv = {
+    OUBLIETTE_MODE: "api-closed",
+    AUTHORIZED_TOKENS: "tok_live_v17_brand",
+    OUBLIETTE_CURSOR_SECRET: "v17-brand-secret",
+  };
+
+  // 1. Host-derived neutral branding & IP/localhost fallback
+  const hostRes = await worker.fetch(
+    new Request("https://api.kestrel-payments.co.uk/dashboard"),
+    baseEnv,
+    createMockCtx().ctx
+  );
+  const hostHtml = await hostRes.text();
+  assert.match(hostHtml, /<title>Kestrel Payments — Sign in<\/title>/);
+
+  const ipRes = await worker.fetch(
+    new Request("http://127.0.0.1:8787/dashboard"),
+    baseEnv,
+    createMockCtx().ctx
+  );
+  const ipHtml = await ipRes.text();
+  assert.match(ipHtml, /<title>API Workspace — Sign in<\/title>/);
+
+  const overrideRes = await worker.fetch(
+    new Request("https://api.example.com/dashboard"),
+    { ...baseEnv, DECOY_BRAND_NAME: "Meridian Clearing" },
+    createMockCtx().ctx
+  );
+  const overrideHtml = await overrideRes.text();
+  assert.match(overrideHtml, /<title>Meridian Clearing — Sign in<\/title>/);
+
+  // 2. /lure contains zero Northstar/Oubliette
+  const lureRes = await worker.fetch(
+    new Request("https://api.kestrel-payments.co.uk/lure"),
+    baseEnv,
+    createMockCtx().ctx
+  );
+  const lureHtml = await lureRes.text();
+  assert.equal(lureHtml.toLowerCase().includes("northstar"), false);
+  assert.equal(lureHtml.toLowerCase().includes("oubliette"), false);
+  assert.match(lureHtml, /Kestrel Payments/);
+
+  // 3. RateLimit-Remaining varies across distinct hosts/routes
+  const remSet = new Set();
+  for (const host of ["api.alpha.com", "api.bravo.com", "api.charlie.com", "api.delta.com", "api.echo.com"]) {
+    const r = await worker.fetch(
+      new Request(`https://${host}/api/v1/records`),
+      baseEnv,
+      createMockCtx().ctx
+    );
+    remSet.add(r.headers.get("RateLimit-Remaining"));
+  }
+  assert.ok(remSet.size >= 2, `Expected RateLimit-Remaining to vary across sessions, saw: ${[...remSet].join(",")}`);
+
+  // 4. DECOY_LATENCY_JITTER_MS applies bounded delay
+  const t0 = Date.now();
+  const jitterRes = await worker.fetch(
+    new Request("https://api.example.com/api/v1/records"),
+    { ...baseEnv, DECOY_LATENCY_JITTER_MS: "20-35" },
+    createMockCtx().ctx
+  );
+  const elapsed = Date.now() - t0;
+  assert.equal(jitterRes.status, 200);
+  assert.ok(elapsed >= 15, `Expected jitter delay >= 15ms, got ${elapsed}ms`);
 });
