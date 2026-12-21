@@ -1992,7 +1992,7 @@ test("v1.5.0 Cf-Access-Jwt-Assertion RS256 JWKS verification", async () => {
 
 test("v1.5.0 PII scrubber (sanitizeTelemetryEvent) and HMAC-signed async telemetry", async () => {
   const req = new Request(
-    "https://api.example.com/api/v1/records?zebra=secretVal&alpha=123&alpha=456",
+    "https://api.example.com/api/v1/records?zebra=secretVal&alpha=querySecretAlpha123&alpha=querySecretBeta456",
     {
       method: "POST",
       headers: {
@@ -2036,7 +2036,8 @@ test("v1.5.0 PII scrubber (sanitizeTelemetryEvent) and HMAC-signed async telemet
     "client-id-secret",
     "client-secret-value",
     "secretVal",
-    "123",
+    "querySecretAlpha123",
+    "querySecretBeta456",
     "203.0.113.42",
     "do-not-capture",
   ]) {
@@ -2435,4 +2436,138 @@ test("v1.4.0 ORIGIN_URL returning 302 to *.cloudflareaccess.com or 401/403 emits
     console.log = originalLog;
     console.warn = originalWarn;
   }
+});
+
+test("v1.6.0 DECOY_SCHEMA_PROFILE serves fluent schema-valid decoys across catalog, ledger, metrics-series, and generic-api", async () => {
+  const secret = "v16-schema-profile-secret";
+  for (const profile of ["generic-api", "catalog", "ledger", "metrics-series"]) {
+    const env = {
+      OUBLIETTE_MODE: "api-closed",
+      AUTHORIZED_TOKENS: "tok_live_v16_profile",
+      DECOY_EXECUTION: "edge-local",
+      DECOY_SCHEMA_PROFILE: profile,
+      OUBLIETTE_CURSOR_SECRET: secret,
+      SISU_TENANT_ID: "tenant_v16_profile",
+    };
+
+    const res1 = await worker.fetch(
+      new Request("https://api.example.com/api/v1/orders"),
+      env,
+      createMockCtx().ctx
+    );
+    assert.equal(res1.status, 200);
+    assertNoOublietteHeaders(res1);
+    const raw1 = await res1.text();
+    assertNoStaticTrapFingerprints(raw1);
+    assert.equal(raw1.toLowerCase().includes("canary"), false);
+    assert.equal(raw1.toLowerCase().includes("watermark"), false);
+
+    const parsed1 = JSON.parse(raw1);
+    assertAllNumbersFinite(parsed1);
+
+    let nextUrl = "";
+    if (profile === "catalog") {
+      assert.equal(parsed1.status, "ok");
+      assert.ok(Array.isArray(parsed1.catalog) && parsed1.catalog.length >= 3);
+      assert.equal(typeof parsed1.catalog[0].sku, "string");
+      assert.equal(typeof parsed1.catalog[0].unit_price_cents, "number");
+      assert.match(parsed1.acct_ref, /^ref_[0-9a-f]{10}$/);
+      nextUrl = parsed1.pagination.next_url;
+    } else if (profile === "ledger") {
+      assert.equal(parsed1.status, "ok");
+      assert.ok(Array.isArray(parsed1.entries) && parsed1.entries.length >= 3);
+      assert.equal(typeof parsed1.entries[0].entry_id, "string");
+      assert.equal(typeof parsed1.entries[0].amount_minor, "number");
+      assert.match(parsed1.acct_ref, /^ref_[0-9a-f]{10}$/);
+      nextUrl = parsed1.pagination.next_url;
+    } else if (profile === "metrics-series") {
+      assert.equal(parsed1.status, "ok");
+      assert.ok(Array.isArray(parsed1.series) && parsed1.series.length >= 3);
+      assert.equal(typeof parsed1.series[0].series_id, "string");
+      assert.equal(typeof parsed1.series[0].value, "number");
+      assert.match(parsed1.trace_code, /^TC-[0-9A-F]{4}-[0-9A-F]{6}$/);
+      nextUrl = parsed1.pagination.next_url;
+    } else {
+      const info1 = classifyPolymorphicVariant(parsed1);
+      nextUrl = info1.nextUrl;
+    }
+
+    // Hop 2 preserves cursor page coherence
+    const res2 = await worker.fetch(
+      new Request(`https://api.example.com${nextUrl}`),
+      env,
+      createMockCtx().ctx
+    );
+    assert.equal(res2.status, 200);
+    const parsed2 = JSON.parse(await res2.text());
+    assertAllNumbersFinite(parsed2);
+    const page2 = parsed2.pagination ? parsed2.pagination.page : parsed2.page;
+    assert.equal(page2, 2, `Expected page 2 for profile ${profile}`);
+  }
+});
+
+test("v1.6.0 forwards X-SiSu-Schema-Profile strictly on remote SANDBOX_URL subrequests and omits it on Layer 0 ORIGIN_URL", async () => {
+  await withMockFetch(
+    async ({ url, headers }) => {
+      if (url.startsWith("https://sandbox.getoubliette.com")) {
+        assert.equal(headers.get("X-SiSu-Schema-Profile"), "ledger");
+        return new Response(JSON.stringify({ status: "ok", entries: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      assert.equal(headers.get("X-SiSu-Schema-Profile"), null);
+      return new Response(JSON.stringify({ origin: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+    async () => {
+      const env = {
+        OUBLIETTE_MODE: "api-closed",
+        AUTHORIZED_TOKENS: "tok_live_v16_remote",
+        ORIGIN_URL: "https://origin-v16.example.com",
+        DECOY_EXECUTION: "remote",
+        DECOY_SCHEMA_PROFILE: "ledger",
+        SISU_TENANT_ID: "tenant_v16_remote",
+      };
+
+      const shuntRes = await worker.fetch(
+        new Request("https://api.example.com/api/v1/export/records"),
+        env,
+        createMockCtx().ctx
+      );
+      assert.equal(shuntRes.status, 200);
+      assert.equal(shuntRes.headers.get("X-SiSu-Schema-Profile"), null);
+
+      const authRes = await worker.fetch(
+        new Request("https://api.example.com/api/v1/orders", {
+          headers: { Authorization: "Bearer tok_live_v16_remote" },
+        }),
+        env,
+        createMockCtx().ctx
+      );
+      assert.equal(authRes.status, 200);
+    }
+  );
+});
+
+test("v1.6.0 CANARY_ENABLED=false disables canary embedding", async () => {
+  const env = {
+    OUBLIETTE_MODE: "api-closed",
+    AUTHORIZED_TOKENS: "tok_live_v16_nocanary",
+    DECOY_EXECUTION: "edge-local",
+    DECOY_SCHEMA_PROFILE: "catalog",
+    CANARY_ENABLED: "false",
+    OUBLIETTE_CURSOR_SECRET: "v16-no-canary-secret",
+  };
+  const res = await worker.fetch(
+    new Request("https://api.example.com/api/v1/catalog"),
+    env,
+    createMockCtx().ctx
+  );
+  assert.equal(res.status, 200);
+  const parsed = await res.json();
+  assert.equal(parsed.acct_ref, undefined);
+  assert.equal(parsed.trace_code, undefined);
 });

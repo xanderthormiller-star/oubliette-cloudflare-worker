@@ -1,5 +1,5 @@
 /**
- * Oubliette Architecture — Cloudflare Worker Edge Shunt (Layer 0 -> Layer 1) v1.5.0
+ * Oubliette Architecture — Cloudflare Worker Edge Shunt (Layer 0 -> Layer 1) v1.6.0
  * Copyright (c) 2026 SiSu
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -26,6 +26,15 @@ const DEFAULT_SANDBOX_TIMEOUT_MS = 4500;
 const DEFAULT_OUBLIETTE_MODE = "shadow-log-only";
 const VALID_OUBLIETTE_MODES = new Set(["shadow-log-only", "api-closed", "web-selective"]);
 const DEFAULT_DECOY_EXECUTION = "edge-local";
+const DEFAULT_DECOY_SCHEMA_PROFILE = "generic-api";
+const VALID_DECOY_SCHEMA_PROFILES = new Set([
+  "generic-api",
+  "catalog",
+  "ledger",
+  "metrics-series",
+]);
+const CANARY_DOMAIN_PREFIX = "oubliette-canary-v1:";
+const SCHEMA_PROFILE_HEADER = "X-SiSu-Schema-Profile";
 const DEFAULT_PROTECTED_PATH_PREFIXES = "/api/";
 const DEFAULT_EDGE_MAX_SHUNT_RPS = 100;
 const MAX_RATE_LIMIT_BUCKETS = 2048;
@@ -841,7 +850,77 @@ function buildDashboardDecoyResponse(requestUrl, cursorCtx) {
   });
 }
 
-function buildTelemetryDecoyResponse(requestUrl, cursorCtx) {
+const CATALOG_TITLES = [
+  "Regional Edge Cache Node",
+  "Managed API Gateway Tier",
+  "Streaming Event Collector",
+  "Automated Ledger Connector",
+  "Enterprise Audit Exporter",
+  "Distributed Session Store",
+  "Zero-Trust Policy Relay",
+  "Multi-Region Read Replica",
+];
+const CATALOG_CATEGORIES = [
+  "infrastructure",
+  "observability",
+  "storage",
+  "networking",
+  "security",
+];
+const LEDGER_MEMOS = [
+  "Monthly infrastructure settlement",
+  "API usage reconciliation",
+  "Regional compute allocation",
+  "Partner clearing batch",
+  "Platform capacity reservation",
+  "Automated invoice settlement",
+];
+const METRIC_DEFINITIONS = [
+  { metric: "http_request_duration_ms", unit: "ms", base: 14.2, scale: 0.45 },
+  { metric: "cache_hit_ratio", unit: "ratio", base: 0.84, scale: 0.002 },
+  { metric: "upstream_pool_utilization", unit: "percent", base: 31.5, scale: 0.5 },
+  { metric: "edge_throughput_rps", unit: "rps", base: 128.0, scale: 2.5 },
+  { metric: "queue_depth_count", unit: "count", base: 4.0, scale: 0.25 },
+];
+
+export function resolveDecoySchemaProfile(env) {
+  const raw =
+    typeof env?.DECOY_SCHEMA_PROFILE === "string"
+      ? env.DECOY_SCHEMA_PROFILE.trim().toLowerCase()
+      : "";
+  return VALID_DECOY_SCHEMA_PROFILES.has(raw) ? raw : DEFAULT_DECOY_SCHEMA_PROFILE;
+}
+
+export function isCanaryEnabled(env) {
+  const raw =
+    typeof env?.CANARY_ENABLED === "string" ? env.CANARY_ENABLED.trim().toLowerCase() : "true";
+  return !["false", "0", "no", "off"].includes(raw);
+}
+
+export async function resolveCanaryKey(env) {
+  const explicitSecret = typeof env?.CANARY_SECRET === "string" ? env.CANARY_SECRET.trim() : "";
+  if (explicitSecret) {
+    return explicitSecret;
+  }
+  const cursorSecret = resolveCursorSecret(env);
+  const derivedBytes = await computeHmacSha256Bytes(
+    cursorSecret,
+    TEXT_ENCODER.encode(CANARY_DOMAIN_PREFIX)
+  );
+  return bytesToHex(derivedBytes);
+}
+
+export async function deriveCanaryIdentifier({ canaryKey, tenantId, anchor, kind = "acct_ref" }) {
+  const message = `${kind}:${tenantId || ""}:${anchor}`;
+  const macBytes = await computeHmacSha256Bytes(canaryKey, TEXT_ENCODER.encode(message));
+  const macHex = bytesToHex(macBytes);
+  if (kind === "trace_code") {
+    return `TC-${macHex.slice(0, 4).toUpperCase()}-${macHex.slice(4, 10).toUpperCase()}`;
+  }
+  return `ref_${macHex.slice(0, 10)}`;
+}
+
+async function buildTelemetryDecoyResponse(requestUrl, cursorCtx, env, incomingHeaders) {
   const b = cursorCtx.contentBytes;
   const generatedAt = new Date(cursorCtx.tsMs).toISOString();
   const region = cursorCtx.region;
@@ -913,6 +992,17 @@ function buildTelemetryDecoyResponse(requestUrl, cursorCtx) {
     },
   };
 
+  if (isCanaryEnabled(env)) {
+    const canaryKey = await resolveCanaryKey(env);
+    const tenantId = resolveTenantKey(env, incomingHeaders);
+    payload.trace_code = await deriveCanaryIdentifier({
+      canaryKey,
+      tenantId,
+      anchor: generatedAt,
+      kind: "trace_code",
+    });
+  }
+
   const telemetryHeaders = new Headers({
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
@@ -936,9 +1026,10 @@ async function buildFallbackTrapResponse(requestUrl, incomingHeaders, env) {
     return buildDashboardDecoyResponse(requestUrl, cursorCtx);
   }
   if (isTelemetryRoute(requestUrl.pathname)) {
-    return buildTelemetryDecoyResponse(requestUrl, cursorCtx);
+    return buildTelemetryDecoyResponse(requestUrl, cursorCtx, env, incomingHeaders);
   }
 
+  const profile = resolveDecoySchemaProfile(env);
   const b = cursorCtx.contentBytes;
   const hex = bytesToHex(b);
   const hexLoop = `${hex}${hex}`;
@@ -952,8 +1043,116 @@ async function buildFallbackTrapResponse(requestUrl, incomingHeaders, env) {
   const selfUrl = `${requestUrl.pathname}${requestUrl.search}`;
 
   let payload;
+  let canaryKind = "acct_ref";
+  let canaryAnchor = "";
 
-  if (cursorCtx.schemaIdx === 0) {
+  if (profile === "catalog") {
+    const items = [];
+    for (let i = 0; i < itemCount; i += 1) {
+      const seq = startOffset + i + 1;
+      const titleIdx = (b[i] + seq) % CATALOG_TITLES.length;
+      const catIdx = (b[i + 5] + seq) % CATALOG_CATEGORIES.length;
+      items.push({
+        sku: `SKU-${codePrefix}-${1000 + seq}`,
+        title: CATALOG_TITLES[titleIdx],
+        category: CATALOG_CATEGORIES[catIdx],
+        unit_price_cents: 1200 + (b[i] % 48) * 250,
+        currency: "USD",
+        in_stock: b[i + 8] % 5 !== 0,
+        region: cursorCtx.region,
+        updated_at: itemTimestamps[i],
+      });
+    }
+    canaryAnchor = `req_${hex.slice(0, 16)}`;
+    canaryKind = "acct_ref";
+    payload = {
+      status: "ok",
+      request_id: canaryAnchor,
+      region: cursorCtx.region,
+      generated_at: pageIso,
+      catalog: items,
+      pagination: {
+        page: cursorCtx.page,
+        page_size: items.length,
+        has_more: true,
+        next_page_token: cursorCtx.nextCursor,
+        next_url: cursorCtx.nextUrl,
+      },
+    };
+  } else if (profile === "ledger") {
+    const entries = [];
+    for (let i = 0; i < itemCount; i += 1) {
+      const hexOff = i * 12;
+      const seq = startOffset + i + 1;
+      const memoIdx = (b[i] + seq) % LEDGER_MEMOS.length;
+      entries.push({
+        entry_id: `led_${hex.slice(hexOff, hexOff + 12)}`,
+        account_code: String(1000 + (b[i] % 9) * 100 + (seq % 99)),
+        direction: b[i + 4] % 2 === 0 ? "credit" : "debit",
+        amount_minor: 500 + (b[i] % 90) * 125,
+        currency: "USD",
+        status: b[i + 7] % 4 === 0 ? "settled" : "posted",
+        memo: LEDGER_MEMOS[memoIdx],
+        region: cursorCtx.region,
+        posted_at: itemTimestamps[i],
+      });
+    }
+    canaryAnchor = `req_${hex.slice(0, 16)}`;
+    canaryKind = "acct_ref";
+    payload = {
+      status: "ok",
+      request_id: canaryAnchor,
+      region: cursorCtx.region,
+      generated_at: pageIso,
+      entries,
+      pagination: {
+        page: cursorCtx.page,
+        page_size: entries.length,
+        has_more: true,
+        next_page_token: cursorCtx.nextCursor,
+        next_url: cursorCtx.nextUrl,
+      },
+    };
+  } else if (profile === "metrics-series") {
+    const series = [];
+    for (let i = 0; i < itemCount; i += 1) {
+      const hexOff = i * 12;
+      const seq = startOffset + i + 1;
+      const def = METRIC_DEFINITIONS[(b[i] + seq) % METRIC_DEFINITIONS.length];
+      const value = Math.round((def.base + (b[i + 3] % 40) * def.scale) * 100) / 100;
+      const p95 =
+        def.unit === "ratio"
+          ? Math.min(1, Math.round((value + 0.04) * 1000) / 1000)
+          : Math.round((value * 1.42) * 100) / 100;
+      series.push({
+        series_id: `ser_${hex.slice(hexOff, hexOff + 12)}`,
+        metric: def.metric,
+        unit: def.unit,
+        value,
+        p95,
+        sample_count: 50 + (b[i + 6] % 450),
+        window_seconds: 300,
+        region: cursorCtx.region,
+        recorded_at: itemTimestamps[i],
+      });
+    }
+    canaryAnchor = `req_${hex.slice(0, 16)}`;
+    canaryKind = "trace_code";
+    payload = {
+      status: "ok",
+      request_id: canaryAnchor,
+      region: cursorCtx.region,
+      generated_at: pageIso,
+      series,
+      pagination: {
+        page: cursorCtx.page,
+        page_size: series.length,
+        has_more: true,
+        next_page_token: cursorCtx.nextCursor,
+        next_url: cursorCtx.nextUrl,
+      },
+    };
+  } else if (cursorCtx.schemaIdx === 0) {
     // Schema 0: Partner Records Feed
     const records = [];
     for (let i = 0; i < itemCount; i += 1) {
@@ -970,9 +1169,11 @@ async function buildFallbackTrapResponse(requestUrl, incomingHeaders, env) {
       });
     }
 
+    canaryAnchor = `req_${hex.slice(0, 16)}`;
+    canaryKind = "acct_ref";
     payload = {
       status: "ok",
-      request_id: `req_${hex.slice(0, 16)}`,
+      request_id: canaryAnchor,
       region: cursorCtx.region,
       generated_at: pageIso,
       records,
@@ -1000,9 +1201,11 @@ async function buildFallbackTrapResponse(requestUrl, incomingHeaders, env) {
       });
     }
 
+    canaryAnchor = `cor_${hex.slice(4, 20)}`;
+    canaryKind = "trace_code";
     payload = {
       ok: true,
-      correlation_id: `cor_${hex.slice(4, 20)}`,
+      correlation_id: canaryAnchor,
       region: cursorCtx.region,
       timestamp: pageIso,
       items,
@@ -1028,9 +1231,11 @@ async function buildFallbackTrapResponse(requestUrl, incomingHeaders, env) {
       });
     }
 
+    canaryAnchor = `trc_${hex.slice(8, 24)}`;
+    canaryKind = "trace_code";
     payload = {
       result: "success",
-      trace_id: `trc_${hex.slice(8, 24)}`,
+      trace_id: canaryAnchor,
       region: cursorCtx.region,
       captured_at: pageIso,
       snapshots,
@@ -1038,6 +1243,17 @@ async function buildFallbackTrapResponse(requestUrl, incomingHeaders, env) {
       continuation_token: cursorCtx.nextCursor,
       next_url: cursorCtx.nextUrl,
     };
+  }
+
+  if (isCanaryEnabled(env) && canaryAnchor) {
+    const canaryKey = await resolveCanaryKey(env);
+    const tenantId = resolveTenantKey(env, incomingHeaders);
+    payload[canaryKind] = await deriveCanaryIdentifier({
+      canaryKey,
+      tenantId,
+      anchor: canaryAnchor,
+      kind: canaryKind,
+    });
   }
 
   const decoyHeaders = new Headers({
@@ -1803,6 +2019,7 @@ async function shuntToSandbox(request, sanitizedHeaders, env, shuntReason, incom
   sandboxHeaders.delete("cf-access-client-secret");
   sandboxHeaders.set("X-Forwarded-Host", extractEffectiveHost(incomingUrl, sanitizedHeaders));
   sandboxHeaders.set(PLUGIN_HEADER, PLUGIN_NAME);
+  sandboxHeaders.set(SCHEMA_PROFILE_HEADER, resolveDecoySchemaProfile(env));
   if (tenantId) {
     sandboxHeaders.set(TENANT_KEY_HEADER, tenantId);
   } else {

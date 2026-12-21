@@ -19,11 +19,11 @@ jobs:
           node-version: "20"
 
       - name: Syntax check & unit tests
-        run: node --check worker.js && node --check scripts/preflight-check.mjs && node --check scripts/generate-secrets.mjs && npm test
+        run: node --check worker.js && node --check scripts/preflight-check.mjs && node --check scripts/generate-secrets.mjs && node --check scripts/verify-canary.mjs && npm test
 
   deploy:
     needs: test
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.CLOUDFLARE_API_TOKEN != ''
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.repository.fork && secrets.CLOUDFLARE_API_TOKEN != ''
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository

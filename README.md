@@ -4,6 +4,13 @@
 
 Edge Layer-0 / Layer-1 defensive traffic router for Cloudflare Workers by **SiSu**.
 
+## What's New in v1.6.0
+
+- **Dual-Horizon RGP Training-Time $\Delta w_t$ Drift (`DECOY_SCHEMA_PROFILE`)**: Select fluent, schema-valid, low-perplexity synthetic record templates (`"generic-api"` default, `"catalog"`, `"ledger"`, or `"metrics-series"`) with realistic timestamps and coherent numeric fields—with zero paradox/garbage strings—so unauthorized scrapers ingesting decoy feeds into LoRA/RAG pipelines experience controlled training-time $\Delta w_t$ drift. In `DECOY_EXECUTION="remote"` mode, the Worker forwards `X-SiSu-Schema-Profile: <profile>` strictly on outbound `SANDBOX_URL` subrequests.
+- **Silent Provenance Canaries (`CANARY_ENABLED` & `npm run verify-canary`)**: Embeds one subtle, format-valid synthetic provenance identifier per response (`acct_ref: "ref_<10-hex>"` or `trace_code: "TC-<4>-<6>"`, indistinguishable from real IDs and never labeled `canary` or `watermark`) using `CANARY_SECRET` or a domain-separated HMAC-SHA256 key derived from `OUBLIETTE_CURSOR_SECRET` (`"oubliette-canary-v1:"`). Verify captured JSON or corpus excerpts offline with the zero-dependency CLI `npm run verify-canary -- --secret <secret> --tenant <id> --file <path>` (deterministic false-positive bound `2^-40` / `2^-48`).
+- **RAG-Consistent `?cursor=` Chains**: Preserves deterministic per-cursor session, region, schema, and monotonic page coherence across multi-hop crawls and `/dashboard` / `/telemetry` decoys.
+- **Colab LoRA Benchmark**: Reproduce the Dual-Horizon RGP training-time $\Delta w_t$ drift evaluation in the [Oubliette Colab LoRA Benchmark](https://colab.research.google.com/github/xanderthormiller-star/oubliette-cloudflare-worker).
+
 ## What's New in v1.5.0
 
 - **Zero Predictable Auth Defaults**: Removed `tok_auto_*` bootstrap token generation. Deploying without `AUTHORIZED_TOKENS` no longer creates predictable credentials. If `OUBLIETTE_MODE="api-closed"` is set while `AUTHORIZED_TOKENS` is empty or unset, the Worker fails safe into `"shadow-log-only"` with a single per-isolate deduplicated warning (`oubliette_unconfigured_auth_tokens`).
@@ -74,6 +81,9 @@ Open `https://sandbox.getoubliette.com/dashboard?tenant=<YOUR_SISU_TENANT_ID>` i
 | :--- | :--- | :--- | :--- |
 | `OUBLIETTE_MODE` | Var | `"shadow-log-only"` | Operating mode: `"shadow-log-only"`, `"api-closed"`, or `"web-selective"` |
 | `DECOY_EXECUTION` | Var | `"edge-local"` | `"edge-local"` (O(1) edge decoys) or `"remote"` (proxy to `SANDBOX_URL`) |
+| `DECOY_SCHEMA_PROFILE` | Var | `"generic-api"` | Fluent decoy schema template: `"generic-api"`, `"catalog"`, `"ledger"`, or `"metrics-series"` |
+| `CANARY_ENABLED` | Var | `"true"` | Embed subtle format-valid provenance IDs (`acct_ref` / `trace_code`) in decoy responses |
+| `CANARY_SECRET` | Secret | `""` | Optional HMAC-SHA256 secret for provenance canaries (falls back to `OUBLIETTE_CURSOR_SECRET`) |
 | `AUTHORIZED_TOKENS` | Secret | `""` | Comma-separated Layer-0 Bearer tokens for constant-time validation |
 | `SISU_TENANT_ID` | Secret | `""` | Tenant ID sent as `X-SiSu-Tenant-Id` and `X-SiSu-Tenant-Key` |
 | `SISU_INGEST_SECRET` | Secret | `""` | HMAC-SHA256 secret for signing async telemetry to `/api/v1/ingest/events` |
@@ -95,9 +105,9 @@ Open `https://sandbox.getoubliette.com/dashboard?tenant=<YOUR_SISU_TENANT_ID>` i
 ## Running Tests
 
 ```bash
-node --check worker.js && node --check scripts/preflight-check.mjs && node --check scripts/generate-secrets.mjs && node --test
+node --check worker.js && node --check scripts/preflight-check.mjs && node --check scripts/generate-secrets.mjs && node --check scripts/verify-canary.mjs && node --test
 ```
 
 ## Support & Feedback
 
-For feedback, suggestions, and help, please email [XanderThor@sisuworldwide.com](mailto:XanderThor@sisuworldwide.com).
+For any comments, suggestions or help, please email xanderthor@sisuworldwide.com
