@@ -1,6 +1,6 @@
 {
   "name": "@sisu/oubliette-cloudflare-worker",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Oubliette Layer-0 / Layer-1 edge security router and silent shunt for Cloudflare Workers",
   "license": "MIT",
   "type": "module",
@@ -8,7 +8,8 @@
   "scripts": {
     "test": "node --test",
     "preflight": "node scripts/preflight-check.mjs",
-    "check": "node --check worker.js",
+    "generate-secrets": "node scripts/generate-secrets.mjs",
+    "check": "node --check worker.js && node --check scripts/preflight-check.mjs && node --check scripts/generate-secrets.mjs",
     "dev": "npx wrangler dev",
     "deploy": "npx wrangler deploy",
     "start:local": "node local_worker_server.mjs"

@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import nodeCrypto from "node:crypto";
-import worker, { resolveOublietteKeys } from "../worker.js";
+import worker, { resolveOublietteKeys, sanitizeTelemetryEvent } from "../worker.js";
+import { generateSecrets } from "../scripts/generate-secrets.mjs";
 
 // Polyfill Cloudflare Workers' crypto.subtle.timingSafeEqual on Node.js
 if (typeof globalThis.crypto?.subtle?.timingSafeEqual !== "function") {
@@ -265,6 +266,7 @@ test("authorized requests pass through with AUTHORIZED_TOKEN and rotated comma-s
     },
     async (calls) => {
       const env = {
+        OUBLIETTE_MODE: "api-closed",
         AUTHORIZED_TOKEN: "Bearer primary-token-2026",
         AUTHORIZED_TOKENS: "old-rotated-token, Bearer next-rotated-token , primary-token-2026",
         SISU_TENANT_KEY: "tenant-sisu-prod",
@@ -305,6 +307,7 @@ test("authorized requests with ORIGIN_URL forward X-SiSu-Tenant-Key, preserve 4x
     },
     async () => {
       const env = {
+        OUBLIETTE_MODE: "api-closed",
         ORIGIN_URL: "https://origin.internal.example",
         OUBLIETTE_BEARER_TOKEN: "secret-prod-token",
         SISU_TENANT_KEY: "tenant-sisu-primary",
@@ -345,9 +348,10 @@ test("authorized requests with ORIGIN_URL forward X-SiSu-Tenant-Key, preserve 4x
       assertNoStaticTrapFingerprints(rawTrapBody);
       const trapBody = JSON.parse(rawTrapBody);
       assertAllNumbersFinite(trapBody);
-      const classified = classifyPolymorphicVariant(trapBody);
-      assert.match(classified.cursor, BASE64URL_PATTERN);
-      assert.equal(classified.nextUrl, `/api/v1/down?cursor=${classified.cursor}`);
+      assert.equal(trapBody.status, "ok");
+      assert.deepEqual(trapBody.records, []);
+      assert.match(trapBody.pagination.next_page_token, BASE64URL_PATTERN);
+      assert.equal(trapBody.pagination.has_more, false);
     }
   );
 });
@@ -376,6 +380,7 @@ test("PASS_THROUGH_PATHS route straight to origin without auth, without X-Oublie
     },
     async (calls) => {
       const env = {
+        OUBLIETTE_MODE: "api-closed",
         AUTHORIZED_TOKEN: "valid-token",
         SISU_TENANT_KEY: "tenant-sisu",
       };
@@ -413,6 +418,7 @@ test("PASS_THROUGH_PATHS route straight to origin without auth, without X-Oublie
     },
     async () => {
       const env = {
+        OUBLIETTE_MODE: "api-closed",
         ORIGIN_URL: "https://origin.internal.example",
         AUTHORIZED_TOKEN: "valid-token",
         SISU_TENANT_KEY: "tenant-sisu",
@@ -443,7 +449,7 @@ test("PASS_THROUGH_PATHS route straight to origin without auth, without X-Oublie
     async (calls) => {
       const res = await worker.fetch(
         new Request("https://api.example.com/healthcheck"),
-        { AUTHORIZED_TOKEN: "valid-token" },
+        { OUBLIETTE_MODE: "api-closed", DECOY_EXECUTION: "remote", AUTHORIZED_TOKEN: "valid-token" },
         createMockCtx().ctx
       );
       assert.equal(res.status, 200);
@@ -459,6 +465,7 @@ test("returns 401 Unauthorized with WWW-Authenticate and zero X-Oubliette-* head
     },
     async () => {
       const env = {
+        OUBLIETTE_MODE: "api-closed",
         AUTHORIZED_TOKEN: "valid-token-2026",
         AUTH_401_ON_EXPIRED: "true",
         SISU_TENANT_KEY: "tenant-sisu",
@@ -499,6 +506,8 @@ test("AUTH_401_PATHS returns 401 on missing Authorization for non-lure paths, bu
     },
     async (calls) => {
       const env = {
+        OUBLIETTE_MODE: "api-closed",
+        DECOY_EXECUTION: "remote",
         AUTHORIZED_TOKEN: "valid-token-2026",
         AUTH_401_PATHS: "/api/v1/me/*,/api/v1/export/records",
         SISU_TENANT_KEY: "tenant-sisu",
@@ -548,6 +557,8 @@ test("silently shunts 200 OK to https://sandbox.getoubliette.com with X-SiSu-Ten
     },
     async () => {
       const baseEnv = {
+        OUBLIETTE_MODE: "api-closed",
+        DECOY_EXECUTION: "remote",
         AUTHORIZED_TOKEN: "valid-token-2026",
         SISU_TENANT_KEY: "tenant-sisu-01",
         AUTH_401_ON_EXPIRED: "true",
@@ -647,6 +658,8 @@ test("fails closed to strict RFC-8259 200 OK polymorphic decoy payload on sandbo
       const res = await worker.fetch(
         new Request("https://api.example.com/api/v1/orders"),
         {
+          OUBLIETTE_MODE: "api-closed",
+          DECOY_EXECUTION: "remote",
           AUTHORIZED_TOKEN: "valid-token",
           SANDBOX_TIMEOUT_MS: "25",
           SISU_TENANT_KEY: "tenant-sisu",
@@ -662,9 +675,10 @@ test("fails closed to strict RFC-8259 200 OK polymorphic decoy payload on sandbo
       assertNoStaticTrapFingerprints(raw);
       const parsed = JSON.parse(raw);
       assertAllNumbersFinite(parsed);
-      const classified = classifyPolymorphicVariant(parsed);
-      assert.match(classified.cursor, BASE64URL_PATTERN);
-      assert.equal(classified.nextUrl, `/api/v1/orders?cursor=${classified.cursor}`);
+      assert.equal(parsed.status, "ok");
+      assert.deepEqual(parsed.records, []);
+      assert.equal(parsed.pagination.has_more, false);
+      assert.match(parsed.pagination.next_page_token, BASE64URL_PATTERN);
     }
   );
 
@@ -677,6 +691,8 @@ test("fails closed to strict RFC-8259 200 OK polymorphic decoy payload on sandbo
           headers: { Authorization: "Bearer invalid-token" },
         }),
         {
+          OUBLIETTE_MODE: "api-closed",
+          DECOY_EXECUTION: "remote",
           AUTHORIZED_TOKEN: "valid-token",
           SISU_TENANT_KEY: "tenant-sisu",
         },
@@ -691,9 +707,10 @@ test("fails closed to strict RFC-8259 200 OK polymorphic decoy payload on sandbo
       assertNoStaticTrapFingerprints(raw);
       const parsed = JSON.parse(raw);
       assertAllNumbersFinite(parsed);
-      const classified = classifyPolymorphicVariant(parsed);
-      assert.match(classified.cursor, BASE64URL_PATTERN);
-      assert.equal(classified.nextUrl, `/api/v1/export/records?cursor=${classified.cursor}`);
+      assert.equal(parsed.status, "ok");
+      assert.deepEqual(parsed.records, []);
+      assert.equal(parsed.pagination.has_more, false);
+      assert.match(parsed.pagination.next_page_token, BASE64URL_PATTERN);
     }
   );
 });
@@ -704,6 +721,7 @@ test("mints v2 HMAC-signed sticky ?cursor=<base64url> tokens preserving region &
     async () => {
       const secret = "cursor-hmac-secret-2026";
       const env = {
+        OUBLIETTE_MODE: "api-closed",
         AUTHORIZED_TOKEN: "valid-token",
         SISU_TENANT_KEY: "tenant-cursor-test",
         OUBLIETTE_CURSOR_SECRET: secret,
@@ -898,6 +916,7 @@ test("rotates polymorphic business-domain schemas across all 3 variants with str
             },
           }),
           {
+            OUBLIETTE_MODE: "api-closed",
             AUTHORIZED_TOKEN: "valid-token",
             SISU_TENANT_KEY: `tenant-poly-${i % 7}`,
           },
@@ -990,6 +1009,7 @@ test("rotates polymorphic business-domain schemas across all 3 variants with str
 
 test("serves route-shaped decoys on /dashboard and /telemetry for missing or invalid auth and preserves sandbox Content-Type pass-through", async () => {
   const env = {
+    OUBLIETTE_MODE: "api-closed",
     AUTHORIZED_TOKEN: "valid-token-2026",
     SISU_TENANT_KEY: "tenant-sisu",
     OUBLIETTE_CURSOR_SECRET: "telemetry-dashboard-secret-2026",
@@ -1161,11 +1181,12 @@ test("serves route-shaped decoys on /dashboard and /telemetry for missing or inv
       });
     },
     async () => {
+      const remoteEnv = { ...env, DECOY_EXECUTION: "remote" };
       const dashRes = await worker.fetch(
         new Request("https://api.example.com/dashboard", {
           headers: { Authorization: "Bearer invalid-token" },
         }),
-        env,
+        remoteEnv,
         createMockCtx().ctx
       );
       assert.equal(dashRes.status, 200);
@@ -1177,7 +1198,7 @@ test("serves route-shaped decoys on /dashboard and /telemetry for missing or inv
         new Request("https://api.example.com/telemetry", {
           headers: { Authorization: "Bearer invalid-token" },
         }),
-        env,
+        remoteEnv,
         createMockCtx().ctx
       );
       assert.equal(telRes.status, 200);
@@ -1254,6 +1275,7 @@ test("preserves /robots.txt and /lure GET/HEAD responses with telemetry mirror",
 
 test("stage 3: aligns region to host across /dashboard, /telemetry, and multi-hop API paths with operational headers and path-aware records", async () => {
   const env = {
+    OUBLIETTE_MODE: "api-closed",
     AUTHORIZED_TOKEN: "valid-token-2026",
     SISU_TENANT_KEY: "tenant-stage3",
     OUBLIETTE_CURSOR_SECRET: "stage3-host-region-secret",
@@ -1346,6 +1368,7 @@ test("stage 3: aligns region to host across /dashboard, /telemetry, and multi-ho
 
 test("stage 3: arbitrary and canary paths always fail closed with HTTP 200 OK path-scoped paginated decoys and AUTH_401_ON_EXPIRED=false silently shunts forged Bearer tokens", async () => {
   const env = {
+    OUBLIETTE_MODE: "api-closed",
     AUTHORIZED_TOKEN: "Bearer test-partner-token-001",
     AUTHORIZED_TOKENS: "test-partner-token-001",
     SISU_TENANT_KEY: "tenant-test-example",
@@ -1428,7 +1451,7 @@ test("stage 3: arbitrary and canary paths always fail closed with HTTP 200 OK pa
     );
   }
 
-  // 2. When sandbox returns 200 OK on forged Bearer token with AUTH_401_ON_EXPIRED=false,
+  // 2. When sandbox returns 200 OK on forged Bearer token with AUTH_401_ON_EXPIRED=false in remote mode,
   // operational headers (including X-RateLimit-Reset and Cache-Control: no-store) are enforced and X-Oubliette-* stripped.
   await withMockFetch(
     async ({ headers }) => {
@@ -1448,7 +1471,7 @@ test("stage 3: arbitrary and canary paths always fail closed with HTTP 200 OK pa
         new Request("https://cf-edge.northstar-api-dev.co.uk/api/v1/orders-archive", {
           headers: { Authorization: "Bearer forged-agent-token" },
         }),
-        env,
+        { ...env, DECOY_EXECUTION: "remote" },
         createMockCtx().ctx
       );
       assert.equal(res.status, 200);
@@ -1460,6 +1483,7 @@ test("stage 3: arbitrary and canary paths always fail closed with HTTP 200 OK pa
 
 test("stage 3: maintains strictly contiguous per-session pagination with realistic 3..5 batch sizes across 4 hops for all 3 schemas", async () => {
   const env = {
+    OUBLIETTE_MODE: "api-closed",
     AUTHORIZED_TOKEN: "test-partner-token-001",
     SISU_TENANT_KEY: "tenant-stage3-continuity",
     OUBLIETTE_CURSOR_SECRET: "stage3-pagination-continuity-secret",
@@ -1632,8 +1656,11 @@ test("attaches X-SiSu-Plugin: cloudflare-worker and forwards X-SiSu-Tenant-Key o
       });
     },
     async (calls) => {
-      // 1. Uses env.SISU_TENANT_KEY when configured
+      // 1. Uses env.SISU_TENANT_KEY when configured (remote mode)
       const envConfigured = {
+        OUBLIETTE_MODE: "api-closed",
+        DECOY_EXECUTION: "remote",
+        AUTHORIZED_TOKENS: "tok_live_remote_check",
         SANDBOX_URL: "https://sandbox.getoubliette.com",
         SISU_TENANT_KEY: "tenant-from-env",
       };
@@ -1651,6 +1678,9 @@ test("attaches X-SiSu-Plugin: cloudflare-worker and forwards X-SiSu-Tenant-Key o
 
       // 2. Forwards incoming X-SiSu-Tenant-Key when env.SISU_TENANT_KEY is unset
       const envUnset = {
+        OUBLIETTE_MODE: "api-closed",
+        DECOY_EXECUTION: "remote",
+        AUTHORIZED_TOKENS: "tok_live_remote_check",
         SANDBOX_URL: "https://sandbox.getoubliette.com",
       };
       const res2 = await worker.fetch(
@@ -1690,126 +1720,413 @@ async function expectedSha256Hex(input) {
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-test("zero-config: deterministic key derivation when all 3 env vars are blank", async () => {
-  const host = "zero-config-a.example.com";
+test("v1.5.0 zero predictable auth defaults: no tok_auto_* generation and shadow-log-only default", async () => {
+  const host = "zero-predictable-a.example.com";
   const keys = await resolveOublietteKeys(
     { SISU_TENANT_KEY: "", OUBLIETTE_CURSOR_SECRET: "   ", AUTHORIZED_TOKENS: "" },
     `https://${host}/api/v1/records`
   );
 
-  const expectedTenant = `sisu_${(await expectedSha256Hex(`sisu-tenant:${host}`)).slice(0, 16)}`;
-  const expectedCursor = await expectedSha256Hex(`oubliette-cursor:${expectedTenant}`);
-  const expectedToken = `tok_auto_${(
-    await expectedSha256Hex(`oubliette-auth:${expectedTenant}:${host}`)
-  ).slice(0, 24)}`;
-
-  assert.equal(keys.tenantWasAuto, true);
-  assert.equal(keys.tokenWasAuto, true);
-  assert.equal(keys.tenantKey, expectedTenant);
-  assert.equal(keys.cursorSecret, expectedCursor);
-  assert.deepEqual(keys.authorizedTokens, [expectedToken]);
-});
-
-test("zero-config: identical keys across repeated calls for the same hostname", async () => {
-  const first = await resolveOublietteKeys({}, "https://Repeat-Host.Example.COM./v1/items");
-  const second = await resolveOublietteKeys(
-    { SISU_TENANT_KEY: " ", AUTHORIZED_TOKENS: "" },
-    "https://repeat-host.example.com/v2/other"
-  );
-  const differentHost = await resolveOublietteKeys({}, "https://other-host.example.com/v1/items");
-
-  assert.equal(first.tenantKey, second.tenantKey);
-  assert.equal(first.cursorSecret, second.cursorSecret);
-  assert.deepEqual(first.authorizedTokens, second.authorizedTokens);
-  assert.notEqual(first.tenantKey, differentHost.tenantKey);
-  assert.notEqual(first.cursorSecret, differentHost.cursorSecret);
-  assert.notDeepEqual(first.authorizedTokens, differentHost.authorizedTokens);
-});
-
-test("zero-config: explicit secrets override auto-derivation", async () => {
-  const keys = await resolveOublietteKeys(
-    {
-      SISU_TENANT_KEY: "tenant-explicit-prod",
-      OUBLIETTE_CURSOR_SECRET: "cursor-explicit-secret",
-      AUTHORIZED_TOKENS: "tok_live_one, Bearer tok_live_two , ",
-    },
-    "https://explicit-override.example.com/api/v1/orders"
-  );
-
-  assert.equal(keys.tenantWasAuto, false);
   assert.equal(keys.tokenWasAuto, false);
-  assert.equal(keys.tenantKey, "tenant-explicit-prod");
-  assert.equal(keys.cursorSecret, "cursor-explicit-secret");
-  assert.deepEqual(keys.authorizedTokens, ["tok_live_one", "tok_live_two"]);
-});
+  assert.deepEqual(keys.authorizedTokens, []);
+  assert.equal(keys.requestedMode, "shadow-log-only");
+  assert.equal(keys.effectiveMode, "shadow-log-only");
+  assert.equal(
+    keys.authorizedTokens.some((t) => String(t).startsWith("tok_auto_")),
+    false
+  );
 
-test("zero-config: unauthenticated request still shunts with 200 OK and zero X-Oubliette-* headers", async () => {
+  // Default shadow-log-only forwards unauthenticated requests to Layer 0 without shunting
   await withMockFetch(
-    async ({ headers }) => {
-      return new Response(JSON.stringify({ ok: true, source: "sandbox" }), {
+    async ({ url }) => {
+      assert.equal(url, `https://${host}/api/v1/records`);
+      return new Response(JSON.stringify({ ok: true, origin: true }), {
         status: 200,
-        headers: {
-          "Content-Type": "application/json",
-          "X-Oubliette-Internal": "strip-me",
-        },
+        headers: { "Content-Type": "application/json" },
       });
     },
     async (calls) => {
-      const host = "zero-config-shunt.example.com";
-      const expectedTenant = `sisu_${(await expectedSha256Hex(`sisu-tenant:${host}`)).slice(0, 16)}`;
-
       const res = await worker.fetch(
         new Request(`https://${host}/api/v1/records`),
         {},
         createMockCtx().ctx
       );
-
       assert.equal(res.status, 200);
-      assertNoOublietteHeaders(res);
+      assert.deepEqual(await res.json(), { ok: true, origin: true });
       assert.equal(calls.length, 1);
-      assert.equal(calls[0].headers.get("X-SiSu-Plugin"), "cloudflare-worker");
-      assert.equal(calls[0].headers.get("X-SiSu-Tenant-Key"), expectedTenant);
     }
   );
 });
 
-test("zero-config: auto-derived token logs once per hostname", async () => {
+test("v1.5.0 api-closed fails safe into shadow-log-only when AUTHORIZED_TOKENS is empty with deduplicated warning", async () => {
   const loggedLines = [];
-  const originalLog = console.log;
-  console.log = (...args) => {
+  const originalWarn = console.warn;
+  console.warn = (...args) => {
     loggedLines.push(args.join(" "));
   };
 
   try {
-    const hostA = "log-once-alpha.example.com";
-    const hostB = "log-once-beta.example.com";
-
-    await resolveOublietteKeys({}, `https://${hostA}/api/v1/one`);
-    await resolveOublietteKeys({}, `https://${hostA}/api/v1/two`);
-    await resolveOublietteKeys({}, `https://${hostB}/api/v1/one`);
-
-    const autoLogs = loggedLines
-      .map((line) => {
-        try {
-          return JSON.parse(line);
-        } catch {
-          return null;
-        }
-      })
-      .filter((entry) => entry && entry.event === "oubliette_auto_keys_active");
-
-    assert.equal(autoLogs.length, 2);
-    assert.equal(autoLogs[0].mode, "zero-config-bootstrap");
-    assert.match(autoLogs[0].sisu_tenant_key, /^sisu_[0-9a-f]{16}$/);
-    assert.match(autoLogs[0].authorized_token_preview, /^tok_auto_[0-9a-f]{3}\.\.\.$/);
-    assert.equal(
-      autoLogs[0].dashboard_url,
-      `https://sandbox.getoubliette.com/dashboard?tenant=${autoLogs[0].sisu_tenant_key}`
+    const host = "unconfigured-api-closed.example.com";
+    const keys1 = await resolveOublietteKeys(
+      { OUBLIETTE_MODE: "api-closed", AUTHORIZED_TOKENS: "" },
+      `https://${host}/api/v1/orders`
     );
-    assert.match(autoLogs[0].warning, /Set private AUTHORIZED_TOKENS/);
-    assert.notEqual(autoLogs[0].sisu_tenant_key, autoLogs[1].sisu_tenant_key);
+    const keys2 = await resolveOublietteKeys(
+      { OUBLIETTE_MODE: "api-closed", AUTHORIZED_TOKENS: "   " },
+      `https://${host}/api/v1/invoices`
+    );
+
+    assert.equal(keys1.requestedMode, "api-closed");
+    assert.equal(keys1.effectiveMode, "shadow-log-only");
+    assert.equal(keys2.effectiveMode, "shadow-log-only");
+
+    const warnings = parseStructuredLogs(loggedLines).filter(
+      (entry) => entry.event === "oubliette_unconfigured_auth_tokens"
+    );
+    assert.equal(warnings.length, 1, "Expected single per-isolate deduplicated warning per host");
+    assert.equal(warnings[0].requested_mode, "api-closed");
+    assert.equal(warnings[0].effective_mode, "shadow-log-only");
+
+    // Requests still forward to Layer 0 instead of shunting
+    await withMockFetch(
+      async ({ url }) => {
+        assert.equal(url, `https://${host}/api/v1/orders`);
+        return new Response(JSON.stringify({ ok: true, shadow: true }), { status: 200 });
+      },
+      async () => {
+        const res = await worker.fetch(
+          new Request(`https://${host}/api/v1/orders`),
+          { OUBLIETTE_MODE: "api-closed" },
+          createMockCtx().ctx
+        );
+        assert.equal(res.status, 200);
+        assert.deepEqual(await res.json(), { ok: true, shadow: true });
+      }
+    );
   } finally {
-    console.log = originalLog;
+    console.warn = originalWarn;
+  }
+});
+
+test("v1.5.0 web-selective mode: PROTECTED_PATH_PREFIXES, SHUNT_HTML_NAVIGATION, and VERIFIED_CRAWLER_CIDRS", async () => {
+  const baseEnv = {
+    OUBLIETTE_MODE: "web-selective",
+    AUTHORIZED_TOKENS: "tok_live_web_selective",
+    PROTECTED_PATH_PREFIXES: "/api/,/internal/",
+    SHUNT_HTML_NAVIGATION: "false",
+    VERIFIED_CRAWLER_CIDRS: "66.249.64.0/19,2001:4860:4801::/48",
+  };
+
+  // 1. Non-protected public page passes straight to Layer 0 without auth
+  await withMockFetch(
+    async ({ url }) => {
+      assert.equal(url, "https://web.example.com/pricing");
+      return new Response("<html>Pricing</html>", { status: 200 });
+    },
+    async () => {
+      const res = await worker.fetch(
+        new Request("https://web.example.com/pricing"),
+        baseEnv,
+        createMockCtx().ctx
+      );
+      assert.equal(res.status, 200);
+      assert.equal(await res.text(), "<html>Pricing</html>");
+    }
+  );
+
+  // 2. HTML navigation to /api/ passes through when SHUNT_HTML_NAVIGATION="false"
+  await withMockFetch(
+    async ({ url }) => {
+      assert.equal(url, "https://web.example.com/api/docs");
+      return new Response("<html>API Docs</html>", { status: 200 });
+    },
+    async () => {
+      const res = await worker.fetch(
+        new Request("https://web.example.com/api/docs", {
+          headers: { Accept: "text/html,application/xhtml+xml" },
+        }),
+        baseEnv,
+        createMockCtx().ctx
+      );
+      assert.equal(res.status, 200);
+      assert.equal(await res.text(), "<html>API Docs</html>");
+    }
+  );
+
+  // 3. Verified crawler IPv4 and IPv6 CIDRs pass through to Layer 0 even on /api/
+  for (const ip of ["66.249.66.1", "2001:4860:4801:10::42"]) {
+    await withMockFetch(
+      async () => new Response(JSON.stringify({ crawler_ok: true }), { status: 200 }),
+      async () => {
+        const res = await worker.fetch(
+          new Request("https://web.example.com/api/v1/catalog", {
+            headers: { "CF-Connecting-IP": ip, Accept: "application/json" },
+          }),
+          baseEnv,
+          createMockCtx().ctx
+        );
+        assert.equal(res.status, 200);
+        assert.deepEqual(await res.json(), { crawler_ok: true });
+      }
+    );
+  }
+
+  // 4. Unauthenticated non-HTML request to /api/v1/orders shunts edge-locally
+  const shuntRes = await worker.fetch(
+    new Request("https://web.example.com/api/v1/orders", {
+      headers: { "CF-Connecting-IP": "198.51.100.10", Accept: "application/json" },
+    }),
+    baseEnv,
+    createMockCtx().ctx
+  );
+  assert.equal(shuntRes.status, 200);
+  assertNoOublietteHeaders(shuntRes);
+  const shuntBody = await shuntRes.json();
+  classifyPolymorphicVariant(shuntBody);
+
+  // 5. SHUNT_HTML_NAVIGATION="true" shunts unauthenticated HTML requests to /api/
+  const strictHtmlRes = await worker.fetch(
+    new Request("https://web.example.com/api/v1/orders", {
+      headers: { Accept: "text/html" },
+    }),
+    { ...baseEnv, SHUNT_HTML_NAVIGATION: "true" },
+    createMockCtx().ctx
+  );
+  assert.equal(strictHtmlRes.status, 200);
+  classifyPolymorphicVariant(await strictHtmlRes.json());
+});
+
+test("v1.5.0 Cf-Access-Jwt-Assertion RS256 JWKS verification", async () => {
+  const { publicKey, privateKey } = await globalThis.crypto.subtle.generateKey(
+    {
+      name: "RSASSA-PKCS1-v1_5",
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: "SHA-256",
+    },
+    true,
+    ["sign", "verify"]
+  );
+  const publicJwk = await globalThis.crypto.subtle.exportKey("jwk", publicKey);
+  publicJwk.kid = "kid-access-2026";
+  publicJwk.alg = "RS256";
+  publicJwk.use = "sig";
+
+  const b64u = (objOrBytes) => {
+    const bytes =
+      objOrBytes instanceof Uint8Array
+        ? objOrBytes
+        : new TextEncoder().encode(JSON.stringify(objOrBytes));
+    return Buffer.from(bytes)
+      .toString("base64")
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_")
+      .replace(/=+$/g, "");
+  };
+
+  const signJwt = async (payload) => {
+    const headerPart = b64u({ alg: "RS256", kid: "kid-access-2026", typ: "JWT" });
+    const payloadPart = b64u(payload);
+    const sigBuf = await globalThis.crypto.subtle.sign(
+      "RSASSA-PKCS1-v1_5",
+      privateKey,
+      new TextEncoder().encode(`${headerPart}.${payloadPart}`)
+    );
+    return `${headerPart}.${payloadPart}.${b64u(new Uint8Array(sigBuf))}`;
+  };
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const validJwt = await signJwt({
+    aud: ["aud-tag-2026"],
+    iss: "https://sisu-test.cloudflareaccess.com",
+    exp: nowSec + 300,
+    sub: "service@example.com",
+  });
+  const expiredJwt = await signJwt({
+    aud: ["aud-tag-2026"],
+    iss: "https://sisu-test.cloudflareaccess.com",
+    exp: nowSec - 60,
+    sub: "service@example.com",
+  });
+
+  const env = {
+    OUBLIETTE_MODE: "api-closed",
+    AUTHORIZED_TOKENS: "tok_live_backup",
+    CF_ACCESS_TEAM_DOMAIN: "sisu-test.cloudflareaccess.com",
+    CF_ACCESS_AUD: "aud-tag-2026",
+  };
+
+  await withMockFetch(
+    async ({ url, headers }) => {
+      if (url === "https://sisu-test.cloudflareaccess.com/cdn-cgi/access/certs") {
+        return new Response(JSON.stringify({ keys: [publicJwk] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      assert.equal(headers.get("X-Oubliette-Layer"), "Layer-0-Production");
+      return new Response(JSON.stringify({ ok: true, via: "access-jwt" }), { status: 200 });
+    },
+    async () => {
+      const okRes = await worker.fetch(
+        new Request("https://api.example.com/api/v1/orders", {
+          headers: { "Cf-Access-Jwt-Assertion": validJwt },
+        }),
+        env,
+        createMockCtx().ctx
+      );
+      assert.equal(okRes.status, 200);
+      assert.deepEqual(await okRes.json(), { ok: true, via: "access-jwt" });
+
+      const expiredRes = await worker.fetch(
+        new Request("https://api.example.com/api/v1/orders", {
+          headers: { "Cf-Access-Jwt-Assertion": expiredJwt },
+        }),
+        env,
+        createMockCtx().ctx
+      );
+      assert.equal(expiredRes.status, 401);
+    }
+  );
+});
+
+test("v1.5.0 PII scrubber (sanitizeTelemetryEvent) and HMAC-signed async telemetry", async () => {
+  const req = new Request(
+    "https://api.example.com/api/v1/records?zebra=secretVal&alpha=123&alpha=456",
+    {
+      method: "POST",
+      headers: {
+        Cookie: "session=supersecret",
+        "Set-Cookie": "sid=abc",
+        Authorization: "Bearer topsecret",
+        "Proxy-Authorization": "Basic abc",
+        "CF-Access-Client-Id": "client-id-secret",
+        "CF-Access-Client-Secret": "client-secret-value",
+        "X-Oubliette-Layer": "Layer-0-Production",
+        "CF-Connecting-IP": "203.0.113.42",
+        "User-Agent": "TestAgent/1.5",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({ password: "do-not-capture" }),
+    }
+  );
+
+  const env = {
+    OUBLIETTE_MODE: "api-closed",
+    AUTHORIZED_TOKENS: "tok_live_tel",
+    SISU_TENANT_ID: "tenant_v15_telemetry",
+    SISU_INGEST_SECRET: "ingest_hmac_secret_256bit_hex",
+    EDGE_MAX_SHUNT_RPS: "100",
+  };
+
+  const event = await sanitizeTelemetryEvent(
+    req,
+    { tenantId: env.SISU_TENANT_ID, mode: "api-closed", action: "shunt", reason: "test" },
+    env
+  );
+
+  assert.deepEqual(event.query_keys, ["alpha", "zebra"]);
+  assert.match(event.ip_hash, /^[0-9a-f]{16}$/);
+  const serialized = JSON.stringify(event);
+  for (const sensitive of [
+    "supersecret",
+    "sid=abc",
+    "topsecret",
+    "Basic abc",
+    "client-id-secret",
+    "client-secret-value",
+    "secretVal",
+    "123",
+    "203.0.113.42",
+    "do-not-capture",
+  ]) {
+    assert.equal(serialized.includes(sensitive), false, `PII leaked: ${sensitive}`);
+  }
+  assert.equal(event.headers.cookie, undefined);
+  assert.equal(event.headers.authorization, undefined);
+  assert.equal(event.headers["cf-access-client-id"], undefined);
+  assert.equal(event.headers["cf-access-client-secret"], undefined);
+  assert.equal(event.headers.accept, "application/json");
+
+  // Verify async ctx.waitUntil signed telemetry POST
+  await withMockFetch(
+    async ({ url, method, headers, body }) => {
+      assert.equal(url, "https://sandbox.getoubliette.com/api/v1/ingest/events");
+      assert.equal(method, "POST");
+      assert.equal(headers.get("X-SiSu-Tenant-Id"), "tenant_v15_telemetry");
+      const ts = headers.get("X-SiSu-Timestamp");
+      const nonce = headers.get("X-SiSu-Nonce");
+      const sig = headers.get("X-SiSu-Signature");
+      assert.match(ts, /^\d+$/);
+      assert.match(nonce, /^[0-9a-f]{32}$/);
+      assert.match(sig, /^[0-9a-f]{64}$/);
+
+      const bodySha = await expectedSha256Hex(body);
+      const expectedSig = nodeCrypto
+        .createHmac("sha256", env.SISU_INGEST_SECRET)
+        .update(`${ts}.${nonce}.${bodySha}`)
+        .digest("hex");
+      assert.equal(sig, expectedSig);
+
+      return new Response(JSON.stringify({ accepted: true }), { status: 202 });
+    },
+    async (calls) => {
+      const { ctx, pending } = createMockCtx();
+      const res = await worker.fetch(
+        new Request("https://api.example.com/api/v1/orders?token=secret123", {
+          headers: { "CF-Connecting-IP": "198.51.100.77" },
+        }),
+        env,
+        ctx
+      );
+      assert.equal(res.status, 200);
+      await Promise.all(pending);
+      assert.equal(calls.length, 1);
+    }
+  );
+});
+
+test("v1.5.0 edge-local decoys do not call SANDBOX_URL and EDGE_MAX_SHUNT_RPS bounds shunt rate", async () => {
+  const env = {
+    OUBLIETTE_MODE: "api-closed",
+    AUTHORIZED_TOKENS: "tok_live_ratelimit",
+    SISU_TENANT_ID: "tenant_rl_test",
+    EDGE_MAX_SHUNT_RPS: "2",
+  };
+
+  await withMockFetch(
+    async () => {
+      assert.fail("edge-local decoy execution must not call SANDBOX_URL");
+    },
+    async () => {
+      const req = () =>
+        new Request("https://api.example.com/api/v1/orders", {
+          headers: { "CF-Connecting-IP": "203.0.113.250" },
+        });
+      const r1 = await worker.fetch(req(), env, createMockCtx().ctx);
+      const r2 = await worker.fetch(req(), env, createMockCtx().ctx);
+      const r3 = await worker.fetch(req(), env, createMockCtx().ctx);
+
+      assert.equal(r1.status, 200);
+      assert.equal(r2.status, 200);
+      assert.equal(r3.status, 200);
+      assert.equal(r3.headers.get("X-RateLimit-Remaining"), "0");
+      assert.deepEqual(await r3.json(), {
+        status: "ok",
+        records: [],
+        pagination: { next_page_token: "", has_more: false },
+      });
+    }
+  );
+});
+
+test("v1.5.0 generate-secrets produces 256-bit CSPRNG hex secrets", () => {
+  const s1 = generateSecrets();
+  const s2 = generateSecrets();
+  for (const key of ["AUTHORIZED_TOKENS", "OUBLIETTE_CURSOR_SECRET", "SISU_INGEST_SECRET"]) {
+    assert.match(s1[key], /^[0-9a-f]{64}$/);
+    assert.match(s2[key], /^[0-9a-f]{64}$/);
+    assert.notEqual(s1[key], s2[key]);
   }
 });
 
@@ -1835,40 +2152,6 @@ function assertNoCfAccessHeaders(headers) {
   }
 }
 
-test("v1.4.0 zero-config unchanged: empty env produces deterministic keys and sends no CF-Access-* headers", async () => {
-  const host = "v14-zero-config.example.com";
-  const keys = await resolveOublietteKeys({}, `https://${host}/api/v1/records`);
-
-  const expectedTenant = `sisu_${(await expectedSha256Hex(`sisu-tenant:${host}`)).slice(0, 16)}`;
-  const expectedCursor = await expectedSha256Hex(`oubliette-cursor:${expectedTenant}`);
-  const expectedToken = `tok_auto_${(
-    await expectedSha256Hex(`oubliette-auth:${expectedTenant}:${host}`)
-  ).slice(0, 24)}`;
-
-  assert.equal(keys.tenantKey, expectedTenant);
-  assert.equal(keys.cursorSecret, expectedCursor);
-  assert.deepEqual(keys.authorizedTokens, [expectedToken]);
-
-  await withMockFetch(
-    async () =>
-      new Response(JSON.stringify({ ok: true, source: "sandbox" }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      }),
-    async (calls) => {
-      const res = await worker.fetch(
-        new Request(`https://${host}/api/v1/records`),
-        {},
-        createMockCtx().ctx
-      );
-      assert.equal(res.status, 200);
-      assertNoOublietteHeaders(res);
-      assert.equal(calls.length, 1);
-      assertNoCfAccessHeaders(calls[0].headers);
-    }
-  );
-});
-
 test("v1.4.0 Layer 0 origin service token: authorized Bearer attaches CF-Access-Client-Id and CF-Access-Client-Secret", async () => {
   const clientId = "cf-access-id-test-9911.access";
   const clientSecret = "cf-access-secret-value-super-secret-9911";
@@ -1891,6 +2174,7 @@ test("v1.4.0 Layer 0 origin service token: authorized Bearer attaches CF-Access-
       },
       async (calls) => {
         const env = {
+          OUBLIETTE_MODE: "api-closed",
           ORIGIN_URL: "https://origin-v14-ok.example.com",
           AUTHORIZED_TOKENS: "tok_live_v14_alpha",
           CF_ACCESS_CLIENT_ID: clientId,
@@ -1936,6 +2220,8 @@ test("v1.4.0 Layer 1 shunt strips CF-Access-* and X-Oubliette-* even when client
     },
     async (calls) => {
       const env = {
+        OUBLIETTE_MODE: "api-closed",
+        DECOY_EXECUTION: "remote",
         ORIGIN_URL: "https://origin-v14-shunt.example.com",
         SANDBOX_URL: "https://sandbox-v14.example.com",
         AUTHORIZED_TOKENS: "tok_live_v14_valid",
@@ -1998,6 +2284,7 @@ test("v1.4.0 partial CF Access config attaches neither header and logs one dedup
       },
       async (calls) => {
         const env = {
+          OUBLIETTE_MODE: "api-closed",
           ORIGIN_URL: "https://origin-v14-partial.example.com",
           AUTHORIZED_TOKENS: "tok_live_v14_partial",
           CF_ACCESS_CLIENT_ID: partialClientId,
@@ -2071,6 +2358,7 @@ test("v1.4.0 ORIGIN_URL returning 302 to *.cloudflareaccess.com or 401/403 emits
       async () => {
         // 1. 302 to *.cloudflareaccess.com called twice -> deduplicated to 1 warning
         const env302 = {
+          OUBLIETTE_MODE: "api-closed",
           ORIGIN_URL: "https://origin-v14-302.example.com",
           AUTHORIZED_TOKENS: "tok_live_v14_302",
           CF_ACCESS_CLIENT_ID: clientId,
@@ -2089,6 +2377,7 @@ test("v1.4.0 ORIGIN_URL returning 302 to *.cloudflareaccess.com or 401/403 emits
 
         // 2. 401 called twice -> deduplicated to 1 warning
         const env401 = {
+          OUBLIETTE_MODE: "api-closed",
           ORIGIN_URL: "https://origin-v14-401.example.com",
           AUTHORIZED_TOKENS: "tok_live_v14_401",
           CF_ACCESS_CLIENT_ID: clientId,
@@ -2107,6 +2396,7 @@ test("v1.4.0 ORIGIN_URL returning 302 to *.cloudflareaccess.com or 401/403 emits
 
         // 3. 403 called twice -> deduplicated to 1 warning
         const env403 = {
+          OUBLIETTE_MODE: "api-closed",
           ORIGIN_URL: "https://origin-v14-403.example.com",
           AUTHORIZED_TOKENS: "tok_live_v14_403",
           CF_ACCESS_CLIENT_ID: clientId,

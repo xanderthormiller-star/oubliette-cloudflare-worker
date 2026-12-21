@@ -1,4 +1,4 @@
-# Oubliette Architecture — SiSu Cloudflare Worker Edge Shunt Configuration
+# Oubliette Architecture — SiSu Cloudflare Worker Edge Shunt Configuration (v1.5.0)
 # Production Deploy via Wrangler: `npx wrangler deploy`
 # Local Dev Deploy via Wrangler:  `npx wrangler deploy --env local`
 
@@ -20,32 +20,45 @@ enabled = true
 enabled = true
 
 [vars]
-# Centralised SiSu Layer-1 Sandbox URL
+# Centralised SiSu Layer-1 Sandbox URL (for async signed telemetry and optional remote decoy mode)
 SANDBOX_URL = "https://sandbox.getoubliette.com"
-# Optional explicit Layer-0 upstream origin URL (leave unset to forward to Cloudflare zone origin)
-# ORIGIN_URL = "https://api.example.com"
+# Operating mode: "shadow-log-only" (safe default), "api-closed", or "web-selective"
+OUBLIETTE_MODE = "shadow-log-only"
+# Decoy execution mode: "edge-local" (O(1) edge-local decoys, default) or "remote" (proxy to SANDBOX_URL)
+DECOY_EXECUTION = "edge-local"
 # Health, discovery, and auth-bootstrap routes passed straight to Layer 0 without trapping
 PASS_THROUGH_PATHS = "/health,/ready,/.well-known,/auth/refresh,/login"
 # High-confidence decoy/lure routes that always silently shunt invalid or missing credentials
 LURE_PATHS = "/api/v1/export/records,/api/v1/internal/keys,/api/v1/admin/ledger"
+# Protected path prefixes when OUBLIETTE_MODE = "web-selective"
+PROTECTED_PATH_PREFIXES = "/api/"
+# Whether to shunt HTML browser navigation in "web-selective" mode ("false" by default)
+SHUNT_HTML_NAVIGATION = "false"
 # Return RFC 6750 401 Unauthorized on expired/invalid Bearer tokens for non-lure routes ("false" for silent 200 OK shunt)
 AUTH_401_ON_EXPIRED = "true"
-# Sandbox upstream timeout in milliseconds before failing closed to the embedded polymorphic decoy
+# Sandbox upstream timeout in milliseconds before failing closed to the benign paginated fallback
 SANDBOX_TIMEOUT_MS = "6000"
+# Bounded edge-local shunt rate limit (requests per second per bucket)
+EDGE_MAX_SHUNT_RPS = "100"
 
 [env.local.vars]
 # Local development defaults (override SANDBOX_URL and secrets in .dev.vars or via `wrangler secret put --env local`)
 SANDBOX_URL = "https://sandbox.getoubliette.com"
+OUBLIETTE_MODE = "shadow-log-only"
+DECOY_EXECUTION = "edge-local"
 PASS_THROUGH_PATHS = "/health,/ready,/.well-known,/auth/refresh,/login"
 LURE_PATHS = "/api/v1/export/records,/api/v1/internal/keys,/api/v1/admin/ledger"
+PROTECTED_PATH_PREFIXES = "/api/"
+SHUNT_HTML_NAVIGATION = "false"
 AUTH_401_ON_EXPIRED = "true"
 SANDBOX_TIMEOUT_MS = "4500"
+EDGE_MAX_SHUNT_RPS = "100"
 
-# Required Secrets for production (DO NOT commit plaintext secrets into wrangler.toml):
-#   npx wrangler secret put OUBLIETTE_BEARER_TOKEN
+# Required Secrets for production (generate with `npm run generate-secrets`, DO NOT commit plaintext):
 #   npx wrangler secret put AUTHORIZED_TOKENS
-#   npx wrangler secret put SISU_TENANT_KEY
 #   npx wrangler secret put OUBLIETTE_CURSOR_SECRET
+#   npx wrangler secret put SISU_TENANT_ID
+#   npx wrangler secret put SISU_INGEST_SECRET
 #
 # Optional Zero Trust (Architecture 1) origin Service Token secrets (DO NOT commit plaintext secrets):
 #   npx wrangler secret put CF_ACCESS_CLIENT_ID

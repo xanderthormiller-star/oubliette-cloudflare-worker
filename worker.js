@@ -1,5 +1,5 @@
 /**
- * Oubliette Architecture — Cloudflare Worker Edge Shunt (Layer 0 -> Layer 1)
+ * Oubliette Architecture — Cloudflare Worker Edge Shunt (Layer 0 -> Layer 1) v1.5.0
  * Copyright (c) 2026 SiSu
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -23,16 +23,24 @@
 
 const DEFAULT_SANDBOX_URL = "https://sandbox.getoubliette.com";
 const DEFAULT_SANDBOX_TIMEOUT_MS = 4500;
-const DEFAULT_CURSOR_SECRET = "sisu-edge-cursor-v2";
+const DEFAULT_OUBLIETTE_MODE = "shadow-log-only";
+const VALID_OUBLIETTE_MODES = new Set(["shadow-log-only", "api-closed", "web-selective"]);
+const DEFAULT_DECOY_EXECUTION = "edge-local";
+const DEFAULT_PROTECTED_PATH_PREFIXES = "/api/";
+const DEFAULT_EDGE_MAX_SHUNT_RPS = 100;
+const MAX_RATE_LIMIT_BUCKETS = 2048;
+const JWKS_CACHE_TTL_MS = 300_000;
 const CURSOR_VERSION_PREFIX = "v2";
 const CURSOR_SEPARATOR_BYTE = 0x1f;
 const CURSOR_MAC_TRUNC_LENGTH = 16;
 const PRODUCTION_LAYER_VALUE = "Layer-0-Production";
 const TENANT_KEY_HEADER = "X-SiSu-Tenant-Key";
 const TENANT_KEY_AUTO_SYMBOL = Symbol("oublietteAutoTenantKey");
-const _loggedAutoHosts = new Set();
+const _loggedUnconfiguredAuth = (globalThis.__oublietteLoggedUnconfiguredAuth ??= new Set());
 const _loggedIncompleteAccess = (globalThis.__oublietteLoggedIncompleteAccess ??= new Set());
 const _loggedOriginAccessRejected = (globalThis.__oublietteLoggedOriginAccessRejected ??= new Set());
+const _shuntRateBuckets = (globalThis.__oublietteShuntBuckets ??= new Map());
+const _jwksCache = (globalThis.__oublietteJwksCache ??= new Map());
 const PLUGIN_HEADER = "X-SiSu-Plugin";
 const PLUGIN_NAME = "cloudflare-worker";
 const DEFAULT_PASS_THROUGH_PATHS = "/health,/ready,/.well-known,/auth/refresh,/login";
@@ -496,10 +504,12 @@ function resolveCursorSecret(env) {
   if (typeof env?.OUBLIETTE_CURSOR_SECRET === "string" && env.OUBLIETTE_CURSOR_SECRET.trim()) {
     return env.OUBLIETTE_CURSOR_SECRET.trim();
   }
-  if (typeof env?.SISU_TENANT_KEY === "string" && env.SISU_TENANT_KEY.trim()) {
-    return env.SISU_TENANT_KEY.trim();
+  if (!globalThis.__oublietteEphemeralCursorSecret) {
+    const randomBytes = new Uint8Array(32);
+    crypto.getRandomValues(randomBytes);
+    globalThis.__oublietteEphemeralCursorSecret = bytesToHex(randomBytes);
   }
-  return DEFAULT_CURSOR_SECRET;
+  return globalThis.__oublietteEphemeralCursorSecret;
 }
 
 async function computeHmacSha256Bytes(secret, dataBytes) {
@@ -1082,8 +1092,514 @@ export function getOriginAccessConfig(env) {
 }
 
 /**
- * Resolve zero-config deterministic Oubliette keys from env or hostname seed.
- * Logs bootstrap telemetry once per isolate per hostname when auto-derived keys are active.
+ * Build a minimal benign paginated 200 OK fallback for upstream timeouts/errors
+ * or rate-limited edge shunts. Zero static trap fingerprints.
+ */
+async function buildBenignPaginatedFallback(requestUrl, incomingHeaders, env, { includeCursor = true } = {}) {
+  let nextPageToken = "";
+  let page = 1;
+  if (includeCursor) {
+    const cursorCtx = await resolveCursorContext(requestUrl, incomingHeaders, env);
+    nextPageToken = cursorCtx.nextCursor;
+    page = cursorCtx.page;
+  }
+
+  const headers = new Headers({
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+  });
+  applyOperationalHeaders(headers, page);
+  if (!includeCursor) {
+    headers.set("X-RateLimit-Remaining", "0");
+  }
+
+  return new Response(
+    JSON.stringify({
+      status: "ok",
+      records: [],
+      pagination: {
+        next_page_token: nextPageToken,
+        has_more: false,
+      },
+    }),
+    {
+      status: 200,
+      headers,
+    }
+  );
+}
+
+/**
+ * Bounded token-bucket rate limiter for edge-local shunting (EDGE_MAX_SHUNT_RPS).
+ * Caps stored buckets at MAX_RATE_LIMIT_BUCKETS to prevent unbounded isolate memory growth.
+ */
+function resolveEdgeMaxShuntRps(env) {
+  const raw = env?.EDGE_MAX_SHUNT_RPS;
+  if (raw === undefined || raw === null || String(raw).trim() === "") {
+    return DEFAULT_EDGE_MAX_SHUNT_RPS;
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return DEFAULT_EDGE_MAX_SHUNT_RPS;
+  }
+  return Math.max(1, Math.floor(parsed));
+}
+
+function consumeShuntToken(bucketKey, env) {
+  const maxRps = resolveEdgeMaxShuntRps(env);
+  const nowMs = Date.now();
+  let bucket = _shuntRateBuckets.get(bucketKey);
+
+  if (!bucket) {
+    if (_shuntRateBuckets.size >= MAX_RATE_LIMIT_BUCKETS) {
+      const oldestKey = _shuntRateBuckets.keys().next().value;
+      if (oldestKey !== undefined) {
+        _shuntRateBuckets.delete(oldestKey);
+      }
+    }
+    bucket = { tokens: maxRps - 1, lastMs: nowMs };
+    _shuntRateBuckets.set(bucketKey, bucket);
+    return { allowed: true, remaining: Math.floor(bucket.tokens) };
+  }
+
+  const elapsedSec = Math.max(0, (nowMs - bucket.lastMs) / 1000);
+  bucket.tokens = Math.min(maxRps, bucket.tokens + elapsedSec * maxRps);
+  bucket.lastMs = nowMs;
+
+  if (bucket.tokens < 1) {
+    return { allowed: false, remaining: 0 };
+  }
+
+  bucket.tokens -= 1;
+  return { allowed: true, remaining: Math.floor(bucket.tokens) };
+}
+
+/**
+ * Parse IPv4 string to 32-bit unsigned integer, or null if invalid.
+ */
+function parseIpv4(ip) {
+  const parts = String(ip || "").trim().split(".");
+  if (parts.length !== 4) {
+    return null;
+  }
+  let acc = 0;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) {
+      return null;
+    }
+    const octet = Number(part);
+    if (octet < 0 || octet > 255) {
+      return null;
+    }
+    acc = ((acc << 8) | octet) >>> 0;
+  }
+  return acc;
+}
+
+/**
+ * Parse IPv6 string to 128-bit BigInt, or null if invalid.
+ */
+function parseIpv6(ip) {
+  const cleaned = String(ip || "").trim().toLowerCase();
+  if (!cleaned || !cleaned.includes(":")) {
+    return null;
+  }
+  const halves = cleaned.split("::");
+  if (halves.length > 2) {
+    return null;
+  }
+  const left = halves[0] ? halves[0].split(":").filter(Boolean) : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":").filter(Boolean) : [];
+  const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0;
+  if (missing < 0 || (halves.length === 1 && left.length !== 8)) {
+    return null;
+  }
+  const groups = [...left, ...Array(missing).fill("0"), ...right];
+  if (groups.length !== 8) {
+    return null;
+  }
+  let acc = 0n;
+  for (const g of groups) {
+    if (!/^[0-9a-f]{1,4}$/.test(g)) {
+      return null;
+    }
+    acc = (acc << 16n) | BigInt(parseInt(g, 16));
+  }
+  return acc;
+}
+
+function isIpInCidr(ip, cidr) {
+  const rawCidr = String(cidr || "").trim();
+  if (!rawCidr) {
+    return false;
+  }
+  const [netStr, prefixStr] = rawCidr.split("/");
+
+  if (netStr.includes(".")) {
+    const ipNum = parseIpv4(ip);
+    const netNum = parseIpv4(netStr);
+    if (ipNum === null || netNum === null) {
+      return false;
+    }
+    const prefix = prefixStr === undefined ? 32 : Number(prefixStr);
+    if (!Number.isInteger(prefix) || prefix < 0 || prefix > 32) {
+      return false;
+    }
+    if (prefix === 0) {
+      return true;
+    }
+    const mask = (0xffffffff << (32 - prefix)) >>> 0;
+    return (ipNum & mask) === (netNum & mask);
+  }
+
+  if (netStr.includes(":")) {
+    const ipBig = parseIpv6(ip);
+    const netBig = parseIpv6(netStr);
+    if (ipBig === null || netBig === null) {
+      return false;
+    }
+    const prefix = prefixStr === undefined ? 128 : Number(prefixStr);
+    if (!Number.isInteger(prefix) || prefix < 0 || prefix > 128) {
+      return false;
+    }
+    if (prefix === 0) {
+      return true;
+    }
+    const shift = BigInt(128 - prefix);
+    return (ipBig >> shift) === (netBig >> shift);
+  }
+
+  return false;
+}
+
+function extractClientIp(headers) {
+  const cfIp = headers?.get?.("CF-Connecting-IP");
+  if (typeof cfIp === "string" && cfIp.trim()) {
+    return cfIp.trim();
+  }
+  const xff = headers?.get?.("X-Forwarded-For");
+  if (typeof xff === "string" && xff.trim()) {
+    const first = xff.split(",")[0].trim();
+    if (first) {
+      return first;
+    }
+  }
+  return "";
+}
+
+function isVerifiedCrawler(headers, env) {
+  const rawCidrs = typeof env?.VERIFIED_CRAWLER_CIDRS === "string" ? env.VERIFIED_CRAWLER_CIDRS.trim() : "";
+  if (!rawCidrs) {
+    return false;
+  }
+  const clientIp = extractClientIp(headers);
+  if (!clientIp) {
+    return false;
+  }
+  for (const cidr of rawCidrs.split(",")) {
+    if (isIpInCidr(clientIp, cidr)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isHtmlNavigationRequest(request, headers) {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return false;
+  }
+  const accept = (headers?.get?.("Accept") || "").toLowerCase();
+  const secFetchMode = (headers?.get?.("Sec-Fetch-Mode") || "").toLowerCase();
+  const secFetchDest = (headers?.get?.("Sec-Fetch-Dest") || "").toLowerCase();
+  return accept.includes("text/html") || secFetchMode === "navigate" || secFetchDest === "document";
+}
+
+function isShuntHtmlNavigationEnabled(env) {
+  const raw = env?.SHUNT_HTML_NAVIGATION;
+  if (typeof raw === "boolean") {
+    return raw;
+  }
+  if (typeof raw !== "string") {
+    return false;
+  }
+  return ["true", "1", "yes", "on"].includes(raw.trim().toLowerCase());
+}
+
+function resolveProtectedPathPrefixes(env) {
+  return parsePathList(env?.PROTECTED_PATH_PREFIXES, DEFAULT_PROTECTED_PATH_PREFIXES);
+}
+
+function resolveDecoyExecution(env) {
+  const raw = typeof env?.DECOY_EXECUTION === "string" ? env.DECOY_EXECUTION.trim().toLowerCase() : "";
+  return raw === "remote" ? "remote" : DEFAULT_DECOY_EXECUTION;
+}
+
+function normalizeTeamDomain(rawDomain) {
+  let domain = String(rawDomain || "").trim().toLowerCase();
+  domain = domain.replace(/^https?:\/\//, "").replace(/\/.*$/, "").replace(/\.$/, "");
+  if (!domain) {
+    return "";
+  }
+  if (!domain.includes(".")) {
+    domain = `${domain}.cloudflareaccess.com`;
+  }
+  return domain;
+}
+
+async function fetchAccessJwks(teamDomain) {
+  const now = Date.now();
+  const cached = _jwksCache.get(teamDomain);
+  if (cached && now - cached.fetchedAt < JWKS_CACHE_TTL_MS) {
+    return cached.keys;
+  }
+
+  const certsUrl = `https://${teamDomain}/cdn-cgi/access/certs`;
+  const res = await fetch(certsUrl, { method: "GET" });
+  if (!res.ok) {
+    return [];
+  }
+  const data = await res.json();
+  const keys = Array.isArray(data?.keys) ? data.keys : [];
+  _jwksCache.set(teamDomain, { keys, fetchedAt: now });
+  return keys;
+}
+
+/**
+ * Verify Cloudflare Access JWT assertion (Cf-Access-Jwt-Assertion) using RS256 JWKS
+ * when both CF_ACCESS_TEAM_DOMAIN and CF_ACCESS_AUD are configured.
+ */
+async function verifyAccessJwt(token, env) {
+  const rawDomain = typeof env?.CF_ACCESS_TEAM_DOMAIN === "string" ? env.CF_ACCESS_TEAM_DOMAIN.trim() : "";
+  const expectedAud = typeof env?.CF_ACCESS_AUD === "string" ? env.CF_ACCESS_AUD.trim() : "";
+  if (!rawDomain || !expectedAud || typeof token !== "string" || !token.trim()) {
+    return false;
+  }
+
+  const teamDomain = normalizeTeamDomain(rawDomain);
+  if (!teamDomain) {
+    return false;
+  }
+
+  const parts = token.trim().split(".");
+  if (parts.length !== 3) {
+    return false;
+  }
+  const [headerB64, payloadB64, sigB64] = parts;
+
+  let header;
+  let payload;
+  try {
+    const headerBytes = base64UrlToBytes(headerB64);
+    const payloadBytes = base64UrlToBytes(payloadB64);
+    if (!headerBytes || !payloadBytes) {
+      return false;
+    }
+    header = JSON.parse(TEXT_DECODER.decode(headerBytes));
+    payload = JSON.parse(TEXT_DECODER.decode(payloadBytes));
+  } catch {
+    return false;
+  }
+
+  if (!header || header.alg !== "RS256") {
+    return false;
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (typeof payload?.exp !== "number" || payload.exp <= nowSec) {
+    return false;
+  }
+  if (typeof payload?.nbf === "number" && payload.nbf > nowSec) {
+    return false;
+  }
+
+  const audList = Array.isArray(payload?.aud) ? payload.aud : [payload?.aud];
+  if (!audList.includes(expectedAud)) {
+    return false;
+  }
+
+  if (typeof payload?.iss === "string" && payload.iss !== `https://${teamDomain}`) {
+    return false;
+  }
+
+  const sigBytes = base64UrlToBytes(sigB64);
+  if (!sigBytes) {
+    return false;
+  }
+
+  let keys;
+  try {
+    keys = await fetchAccessJwks(teamDomain);
+  } catch {
+    return false;
+  }
+
+  const candidates = header.kid
+    ? keys.filter((k) => k && k.kid === header.kid)
+    : keys.filter((k) => k && k.kty === "RSA");
+
+  const signingInput = TEXT_ENCODER.encode(`${headerB64}.${payloadB64}`);
+  for (const jwk of candidates) {
+    try {
+      const cryptoKey = await crypto.subtle.importKey(
+        "jwk",
+        jwk,
+        { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+        false,
+        ["verify"]
+      );
+      const valid = await crypto.subtle.verify(
+        "RSASSA-PKCS1-v1_5",
+        cryptoKey,
+        sigBytes,
+        signingInput
+      );
+      if (valid) {
+        return true;
+      }
+    } catch {
+      // Try next candidate JWK
+    }
+  }
+
+  return false;
+}
+
+function getIpPrefixForHash(ip) {
+  const trimmed = String(ip || "").trim();
+  if (!trimmed) {
+    return "0.0.0";
+  }
+  if (trimmed.includes(".")) {
+    const octets = trimmed.split(".");
+    if (octets.length === 4) {
+      return `${octets[0]}.${octets[1]}.${octets[2]}`;
+    }
+  }
+  if (trimmed.includes(":")) {
+    const groups = trimmed.toLowerCase().split(":");
+    return groups.slice(0, 3).join(":");
+  }
+  return "unknown";
+}
+
+const SENSITIVE_TELEMETRY_HEADERS = new Set([
+  "cookie",
+  "set-cookie",
+  "authorization",
+  "proxy-authorization",
+  "cf-access-jwt-assertion",
+]);
+
+/**
+ * PII Scrubber: strip Cookie, Set-Cookie, Authorization, Proxy-Authorization,
+ * CF-Access-Client-*, X-Oubliette-*, request body, and raw query values (keep sorted keys only).
+ * Hash client IP prefix with daily-rotated salt: sha256(dailySalt + ipPrefix).slice(0, 16).
+ */
+export async function sanitizeTelemetryEvent(request, meta = {}, env = {}) {
+  const url = request?.url instanceof URL ? request.url : new URL(String(request?.url || "https://localhost/"));
+  const headers = request?.headers instanceof Headers ? request.headers : new Headers(request?.headers || {});
+
+  const scrubbedHeaders = {};
+  for (const [rawName, value] of headers.entries()) {
+    const name = rawName.toLowerCase();
+    if (
+      SENSITIVE_TELEMETRY_HEADERS.has(name) ||
+      name.startsWith("cf-access-client-") ||
+      name.startsWith("x-oubliette-") ||
+      name === "cf-connecting-ip" ||
+      name === "x-forwarded-for"
+    ) {
+      continue;
+    }
+    scrubbedHeaders[name] = String(value).slice(0, 256);
+  }
+
+  const sortedQueryKeys = [...new Set(url.searchParams.keys())].sort();
+  const clientIp = extractClientIp(headers);
+  const ipPrefix = getIpPrefixForHash(clientIp);
+  const dayUtc = new Date().toISOString().slice(0, 10);
+  const saltMaterial =
+    (typeof env?.SISU_INGEST_SECRET === "string" && env.SISU_INGEST_SECRET.trim()) ||
+    resolveTenantKey(env, headers) ||
+    "sisu-daily-salt";
+  const dailySalt = await sha256Hex(`sisu-ip-salt:${dayUtc}:${saltMaterial}`);
+  const ipHash = (await sha256Hex(`${dailySalt}${ipPrefix}`)).slice(0, 16);
+
+  return {
+    timestamp: new Date().toISOString(),
+    tenant_id: meta.tenantId || resolveTenantKey(env, headers),
+    mode: meta.mode || DEFAULT_OUBLIETTE_MODE,
+    action: meta.action || "observe",
+    reason: meta.reason || "",
+    method: String(request?.method || "GET").toUpperCase(),
+    path: url.pathname,
+    query_keys: sortedQueryKeys,
+    ip_hash: ipHash,
+    user_agent: (headers.get("User-Agent") || "").slice(0, 256),
+    headers: scrubbedHeaders,
+  };
+}
+
+/**
+ * Sign and dispatch async telemetry via ctx.waitUntil to <SANDBOX_URL>/api/v1/ingest/events.
+ */
+function dispatchSignedTelemetry(request, meta, env, ctx) {
+  if (!ctx || typeof ctx.waitUntil !== "function") {
+    return;
+  }
+  const ingestSecret =
+    typeof env?.SISU_INGEST_SECRET === "string" ? env.SISU_INGEST_SECRET.trim() : "";
+  if (!ingestSecret) {
+    return;
+  }
+
+  const configuredSandbox = typeof env?.SANDBOX_URL === "string" ? env.SANDBOX_URL.trim() : "";
+  const sandboxBase = configuredSandbox || DEFAULT_SANDBOX_URL;
+  let ingestUrl;
+  try {
+    const base = new URL(sandboxBase);
+    const basePath = base.pathname === "/" ? "" : base.pathname.replace(/\/+$/, "");
+    ingestUrl = `${base.origin}${basePath}/api/v1/ingest/events`;
+  } catch {
+    return;
+  }
+
+  const task = (async () => {
+    const event = await sanitizeTelemetryEvent(request, meta, env);
+    const bodyStr = JSON.stringify(event);
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const nonceBytes = new Uint8Array(16);
+    crypto.getRandomValues(nonceBytes);
+    const nonce = bytesToHex(nonceBytes);
+    const bodySha256 = await sha256Hex(bodyStr);
+    const sigBytes = await computeHmacSha256(
+      ingestSecret,
+      `${timestamp}.${nonce}.${bodySha256}`
+    );
+    const signature = bytesToHex(sigBytes);
+
+    await fetch(ingestUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        [PLUGIN_HEADER]: PLUGIN_NAME,
+        "X-SiSu-Tenant-Id": event.tenant_id || "",
+        "X-SiSu-Timestamp": timestamp,
+        "X-SiSu-Nonce": nonce,
+        "X-SiSu-Signature": signature,
+      },
+      body: bodyStr,
+    });
+  })().catch(() => {});
+
+  ctx.waitUntil(task);
+}
+
+/**
+ * Resolve Oubliette keys and effective operating mode from env.
+ * Zero predictable auth defaults: never generates tok_auto_* tokens.
+ * If OUBLIETTE_MODE === "api-closed" and AUTHORIZED_TOKENS is empty/unset,
+ * fails safe into "shadow-log-only" with a single per-isolate deduplicated warning.
  */
 export async function resolveOublietteKeys(env, requestUrl) {
   let hostSeed = "localhost";
@@ -1094,6 +1610,7 @@ export async function resolveOublietteKeys(env, requestUrl) {
   }
 
   const explicitTenantKey =
+    (typeof env?.SISU_TENANT_ID === "string" && env.SISU_TENANT_ID.trim()) ||
     (typeof env?.SISU_TENANT_KEY === "string" && env.SISU_TENANT_KEY.trim()) ||
     (typeof env?.OUBLIETTE_TENANT_KEY === "string" && env.OUBLIETTE_TENANT_KEY.trim()) ||
     (typeof env?.TENANT_KEY === "string" && env.TENANT_KEY.trim()) ||
@@ -1103,60 +1620,49 @@ export async function resolveOublietteKeys(env, requestUrl) {
     ? `sisu_${(await sha256Hex("sisu-tenant:" + hostSeed)).slice(0, 16)}`
     : explicitTenantKey;
 
-  const explicitCursorSecret =
-    typeof env?.OUBLIETTE_CURSOR_SECRET === "string" ? env.OUBLIETTE_CURSOR_SECRET.trim() : "";
-  const cursorSecret =
-    explicitCursorSecret || (await sha256Hex("oubliette-cursor:" + tenantKey));
+  const cursorSecret = resolveCursorSecret(env);
+  const authorizedTokens = resolveExpectedTokens(env);
 
-  const configuredTokenSources = [
-    env?.AUTHORIZED_TOKENS,
-    env?.AUTHORIZED_TOKEN,
-    env?.OUBLIETTE_BEARER_TOKEN,
-  ]
-    .filter((value) => typeof value === "string" && value.trim().length > 0)
-    .map((value) => value.trim());
-  const tokenWasAuto = configuredTokenSources.length === 0;
-  const rawTokens = tokenWasAuto
-    ? `tok_auto_${(await sha256Hex("oubliette-auth:" + tenantKey + ":" + hostSeed)).slice(0, 24)}`
-    : configuredTokenSources.join(",");
+  const rawMode =
+    typeof env?.OUBLIETTE_MODE === "string" ? env.OUBLIETTE_MODE.trim().toLowerCase() : "";
+  const requestedMode = VALID_OUBLIETTE_MODES.has(rawMode) ? rawMode : DEFAULT_OUBLIETTE_MODE;
 
-  const authorizedTokens = [];
-  for (const part of rawTokens.split(",")) {
-    addNormalizedToken(authorizedTokens, part);
+  let effectiveMode = requestedMode;
+  if (requestedMode === "api-closed" && authorizedTokens.length === 0) {
+    effectiveMode = "shadow-log-only";
+    if (!_loggedUnconfiguredAuth.has(hostSeed)) {
+      _loggedUnconfiguredAuth.add(hostSeed);
+      console.warn(
+        JSON.stringify({
+          event: "oubliette_unconfigured_auth_tokens",
+          requested_mode: "api-closed",
+          effective_mode: "shadow-log-only",
+          sisu_tenant_id: tenantKey,
+          warning:
+            "AUTHORIZED_TOKENS is empty or unset while OUBLIETTE_MODE=api-closed. Failing safe into shadow-log-only mode. Run `npm run generate-secrets` and configure AUTHORIZED_TOKENS.",
+        })
+      );
+    }
   }
 
   const { hasOriginAccessAuth } = getOriginAccessConfig(env);
-
-  if ((tenantWasAuto || tokenWasAuto) && !_loggedAutoHosts.has(hostSeed)) {
-    _loggedAutoHosts.add(hostSeed);
-    console.log(
-      JSON.stringify({
-        event: "oubliette_auto_keys_active",
-        mode: "zero-config-bootstrap",
-        sisu_tenant_key: tenantKey,
-        authorized_token_preview: tokenWasAuto ? `${rawTokens.slice(0, 12)}...` : "configured",
-        origin_access_service_token: hasOriginAccessAuth,
-        dashboard_url: `https://sandbox.getoubliette.com/dashboard?tenant=${tenantKey}`,
-        warning:
-          "Hostname-derived bootstrap token is active. Set private AUTHORIZED_TOKENS before protecting sensitive production APIs.",
-      })
-    );
-  }
 
   return {
     hostSeed,
     tenantKey,
     cursorSecret,
     authorizedTokens,
+    requestedMode,
+    effectiveMode,
     tenantWasAuto,
-    tokenWasAuto,
+    tokenWasAuto: false,
     originAccess: { hasOriginAccessAuth },
   };
 }
 
 /**
- * Resolve tenant key from SISU_TENANT_KEY (primary), OUBLIETTE_TENANT_KEY, TENANT_KEY,
- * or an incoming X-SiSu-Tenant-Key header when configured/provided.
+ * Resolve tenant key from SISU_TENANT_ID / SISU_TENANT_KEY (primary), OUBLIETTE_TENANT_KEY,
+ * TENANT_KEY, or an incoming X-SiSu-Tenant-Key header when configured/provided.
  */
 function resolveTenantKey(env, incomingHeaders) {
   if (env?.[TENANT_KEY_AUTO_SYMBOL]) {
@@ -1164,6 +1670,9 @@ function resolveTenantKey(env, incomingHeaders) {
     if (typeof incomingKey === "string" && incomingKey.trim()) {
       return incomingKey.trim();
     }
+  }
+  if (typeof env?.SISU_TENANT_ID === "string" && env.SISU_TENANT_ID.trim()) {
+    return env.SISU_TENANT_ID.trim();
   }
   if (typeof env?.SISU_TENANT_KEY === "string" && env.SISU_TENANT_KEY.trim()) {
     return env.SISU_TENANT_KEY.trim();
@@ -1238,11 +1747,43 @@ function mirrorProbeToSandbox(request, env, ctx, incomingUrl) {
 }
 
 /**
- * Silently shunt unauthenticated, malformed, invalid, or spoofed traffic to the Layer-1 sandbox.
- * Defaults to https://sandbox.getoubliette.com when SANDBOX_URL is unset/blank and fails closed into a
- * route-shaped or polymorphic 200 OK decoy if the sandbox times out, errors, or returns non-200.
+ * Silently shunt unauthenticated, malformed, invalid, or spoofed traffic.
+ * - Enforces bounded EDGE_MAX_SHUNT_RPS token-bucket rate limiter.
+ * - Dispatches async signed telemetry via ctx.waitUntil when SISU_INGEST_SECRET is configured.
+ * - In DECOY_EXECUTION="edge-local" (default): serves O(1) domain-rotated polymorphic JSON or
+ *   route-shaped /dashboard & /telemetry decoys directly at the edge.
+ * - In DECOY_EXECUTION="remote": proxies to SANDBOX_URL (stripping CF-Access-Client-*), failing
+ *   closed to the benign paginated fallback on upstream timeout, error, or non-200 status.
  */
-async function shuntToSandbox(request, sanitizedHeaders, env, shuntReason, incomingUrl) {
+async function shuntToSandbox(request, sanitizedHeaders, env, shuntReason, incomingUrl, ctx, effectiveMode) {
+  const tenantId = resolveTenantKey(env, sanitizedHeaders);
+  const clientIpPrefix = getIpPrefixForHash(extractClientIp(sanitizedHeaders));
+  const rateBucketKey = `${tenantId}:${clientIpPrefix}`;
+  const rateResult = consumeShuntToken(rateBucketKey, env);
+
+  if (!rateResult.allowed) {
+    return buildBenignPaginatedFallback(incomingUrl, sanitizedHeaders, env, {
+      includeCursor: false,
+    });
+  }
+
+  dispatchSignedTelemetry(
+    request,
+    {
+      tenantId,
+      mode: effectiveMode || DEFAULT_OUBLIETTE_MODE,
+      action: "shunt",
+      reason: shuntReason,
+    },
+    env,
+    ctx
+  );
+
+  const decoyExecution = resolveDecoyExecution(env);
+  if (decoyExecution !== "remote") {
+    return buildFallbackTrapResponse(incomingUrl, sanitizedHeaders, env);
+  }
+
   const configuredSandbox = typeof env?.SANDBOX_URL === "string" ? env.SANDBOX_URL.trim() : "";
   const sandboxBase = configuredSandbox || DEFAULT_SANDBOX_URL;
 
@@ -1252,7 +1793,7 @@ async function shuntToSandbox(request, sanitizedHeaders, env, shuntReason, incom
     const basePath = base.pathname === "/" ? "" : base.pathname.replace(/\/+$/, "");
     targetUrl = new URL(`${base.origin}${basePath}${incomingUrl.pathname}${incomingUrl.search}`);
   } catch {
-    return buildFallbackTrapResponse(incomingUrl, sanitizedHeaders, env);
+    return buildBenignPaginatedFallback(incomingUrl, sanitizedHeaders, env);
   }
 
   const sandboxHeaders = new Headers(sanitizedHeaders);
@@ -1262,9 +1803,8 @@ async function shuntToSandbox(request, sanitizedHeaders, env, shuntReason, incom
   sandboxHeaders.delete("cf-access-client-secret");
   sandboxHeaders.set("X-Forwarded-Host", extractEffectiveHost(incomingUrl, sanitizedHeaders));
   sandboxHeaders.set(PLUGIN_HEADER, PLUGIN_NAME);
-  const tenantKey = resolveTenantKey(env, sanitizedHeaders);
-  if (tenantKey) {
-    sandboxHeaders.set(TENANT_KEY_HEADER, tenantKey);
+  if (tenantId) {
+    sandboxHeaders.set(TENANT_KEY_HEADER, tenantId);
   } else {
     sandboxHeaders.delete(TENANT_KEY_HEADER);
   }
@@ -1291,7 +1831,7 @@ async function shuntToSandbox(request, sanitizedHeaders, env, shuntReason, incom
 
     // Silent Shunt Invariant: never surface non-200 upstream responses (401/403/404/502/504/etc.)
     if (sandboxResponse.status !== 200) {
-      return buildFallbackTrapResponse(incomingUrl, sanitizedHeaders, env);
+      return buildBenignPaginatedFallback(incomingUrl, sanitizedHeaders, env);
     }
 
     const responseHeaders = new Headers();
@@ -1311,7 +1851,7 @@ async function shuntToSandbox(request, sanitizedHeaders, env, shuntReason, incom
       headers: responseHeaders,
     });
   } catch {
-    return buildFallbackTrapResponse(incomingUrl, sanitizedHeaders, env);
+    return buildBenignPaginatedFallback(incomingUrl, sanitizedHeaders, env);
   } finally {
     clearTimeout(timerId);
   }
@@ -1404,7 +1944,7 @@ async function forwardToLayer0(
         }
 
         if (!isPassThrough && originResponse.status >= 500) {
-          return buildFallbackTrapResponse(incomingUrl, sanitizedHeaders, env);
+          return buildBenignPaginatedFallback(incomingUrl, sanitizedHeaders, env);
         }
         return new Response(originResponse.body, {
           status: originResponse.status,
@@ -1457,7 +1997,7 @@ async function forwardToLayer0(
       headers: originResponse.headers,
     });
   } catch {
-    return buildFallbackTrapResponse(incomingUrl, sanitizedHeaders, env);
+    return buildBenignPaginatedFallback(incomingUrl, sanitizedHeaders, env);
   }
 }
 
@@ -1468,10 +2008,12 @@ const handleRequest = withOublietteHeaderStripping(
     const effectiveEnv = {
       ...(env || {}),
       SISU_TENANT_KEY: resolvedKeys.tenantKey,
+      SISU_TENANT_ID: resolvedKeys.tenantKey,
       OUBLIETTE_CURSOR_SECRET: resolvedKeys.cursorSecret,
       AUTHORIZED_TOKENS: resolvedKeys.authorizedTokens.join(","),
       [TENANT_KEY_AUTO_SYMBOL]: resolvedKeys.tenantWasAuto,
     };
+    const effectiveMode = resolvedKeys.effectiveMode;
 
     // 0. Public crawler / directory endpoints (/robots.txt and /lure) — 200 OK, zero X-Oubliette-* headers
     if (
@@ -1479,6 +2021,12 @@ const handleRequest = withOublietteHeaderStripping(
       incomingUrl.pathname === "/robots.txt"
     ) {
       mirrorProbeToSandbox(request, effectiveEnv, ctx, incomingUrl);
+      dispatchSignedTelemetry(
+        request,
+        { tenantId: resolvedKeys.tenantKey, mode: effectiveMode, action: "probe", reason: "robots_txt" },
+        effectiveEnv,
+        ctx
+      );
       return new Response(request.method === "HEAD" ? null : ROBOTS_TXT_BODY, {
         status: 200,
         headers: {
@@ -1493,6 +2041,12 @@ const handleRequest = withOublietteHeaderStripping(
       incomingUrl.pathname === "/lure"
     ) {
       mirrorProbeToSandbox(request, effectiveEnv, ctx, incomingUrl);
+      dispatchSignedTelemetry(
+        request,
+        { tenantId: resolvedKeys.tenantKey, mode: effectiveMode, action: "probe", reason: "lure_html" },
+        effectiveEnv,
+        ctx
+      );
       return new Response(request.method === "HEAD" ? null : LURE_HTML_BODY, {
         status: 200,
         headers: {
@@ -1502,48 +2056,20 @@ const handleRequest = withOublietteHeaderStripping(
       });
     }
 
-    // 1. Untrusted Header Sanitization already enforced on ingress by middleware
-    if (spoofedHeaderDetected) {
-      return shuntToSandbox(
-        request,
-        sanitizedHeaders,
-        effectiveEnv,
-        "spoofed_oubliette_header",
-        incomingUrl
-      );
-    }
-
-    // 2. Pass-through health, discovery, and auth-bootstrap routes go straight to Layer 0
+    // 1. Check Pass-Through, Lure, and Auth paths
     const passThroughPaths = resolvePassThroughPaths(effectiveEnv);
-    if (matchesPathList(incomingUrl.pathname, passThroughPaths)) {
-      return forwardToLayer0(request, sanitizedHeaders, effectiveEnv, incomingUrl, {
-        isPassThrough: true,
-      });
-    }
-
-    // 3. Classify route and check Authorization header
     const lurePaths = resolveLurePaths(effectiveEnv);
     const auth401Paths = resolveAuth401Paths(effectiveEnv);
+    const isPassThrough = matchesPathList(incomingUrl.pathname, passThroughPaths);
     const isLurePath = matchesPathList(incomingUrl.pathname, lurePaths);
     const isAuth401Path = matchesPathList(incomingUrl.pathname, auth401Paths);
     const auth401OnExpired = isAuth401OnExpiredEnabled(effectiveEnv);
 
+    // 2. Authenticate request via Bearer token OR Cf-Access-Jwt-Assertion (when configured)
     const authHeader = sanitizedHeaders.get("Authorization");
-    if (!authHeader || !authHeader.trim()) {
-      if (isAuth401Path && !isLurePath) {
-        return buildUnauthorizedResponse();
-      }
-      return shuntToSandbox(
-        request,
-        sanitizedHeaders,
-        effectiveEnv,
-        "missing_authorization",
-        incomingUrl
-      );
-    }
-
     const providedToken = extractBearerToken(authHeader);
     let isAuthorized = false;
+
     if (providedToken) {
       const expectedTokens = resolveExpectedTokens(effectiveEnv);
       for (const expectedToken of expectedTokens) {
@@ -1553,20 +2079,129 @@ const handleRequest = withOublietteHeaderStripping(
       }
     }
 
+    if (!isAuthorized) {
+      const accessJwt = sanitizedHeaders.get("Cf-Access-Jwt-Assertion");
+      if (accessJwt && (await verifyAccessJwt(accessJwt, effectiveEnv))) {
+        isAuthorized = true;
+      }
+    }
+
+    // 3. Shadow-Log-Only Mode (Default): observe & emit signed telemetry, never shunt/block Layer 0
+    if (effectiveMode === "shadow-log-only") {
+      if (spoofedHeaderDetected || isLurePath || !isAuthorized) {
+        const shadowReason = spoofedHeaderDetected
+          ? "spoofed_oubliette_header"
+          : isLurePath
+          ? "lure_path_hit"
+          : providedToken
+          ? "invalid_bearer_token"
+          : "missing_authorization";
+        dispatchSignedTelemetry(
+          request,
+          {
+            tenantId: resolvedKeys.tenantKey,
+            mode: effectiveMode,
+            action: "shadow_observe",
+            reason: shadowReason,
+          },
+          effectiveEnv,
+          ctx
+        );
+      }
+      return forwardToLayer0(request, sanitizedHeaders, effectiveEnv, incomingUrl, {
+        isPassThrough: true,
+      });
+    }
+
+    // 4. Untrusted Header Sanitization (enforced in api-closed and web-selective)
+    if (spoofedHeaderDetected) {
+      return shuntToSandbox(
+        request,
+        sanitizedHeaders,
+        effectiveEnv,
+        "spoofed_oubliette_header",
+        incomingUrl,
+        ctx,
+        effectiveMode
+      );
+    }
+
+    // 5. Pass-through health, discovery, and auth-bootstrap routes go straight to Layer 0
+    if (isPassThrough) {
+      return forwardToLayer0(request, sanitizedHeaders, effectiveEnv, incomingUrl, {
+        isPassThrough: true,
+      });
+    }
+
+    // 6. Web-Selective Mode: allow verified crawlers, non-shunted HTML navigation, and non-protected paths
+    if (effectiveMode === "web-selective") {
+      if (!isLurePath) {
+        if (isVerifiedCrawler(sanitizedHeaders, effectiveEnv)) {
+          return forwardToLayer0(request, sanitizedHeaders, effectiveEnv, incomingUrl, {
+            isPassThrough: true,
+          });
+        }
+        if (!isShuntHtmlNavigationEnabled(effectiveEnv) && isHtmlNavigationRequest(request, sanitizedHeaders)) {
+          return forwardToLayer0(request, sanitizedHeaders, effectiveEnv, incomingUrl, {
+            isPassThrough: true,
+          });
+        }
+        const protectedPrefixes = resolveProtectedPathPrefixes(effectiveEnv);
+        if (!matchesPathList(incomingUrl.pathname, protectedPrefixes)) {
+          return forwardToLayer0(request, sanitizedHeaders, effectiveEnv, incomingUrl, {
+            isPassThrough: true,
+          });
+        }
+      }
+    }
+
+    // 7. Enforce Authorization for api-closed and protected/lure web-selective routes
     if (isAuthorized) {
       return forwardToLayer0(request, sanitizedHeaders, effectiveEnv, incomingUrl, {
         isPassThrough: false,
       });
     }
 
-    const failureReason = providedToken ? "invalid_bearer_token" : "malformed_authorization";
+    const hasAccessJwt = Boolean(sanitizedHeaders.get("Cf-Access-Jwt-Assertion"));
+    if ((!authHeader || !authHeader.trim()) && !hasAccessJwt) {
+      if (isAuth401Path && !isLurePath) {
+        return buildUnauthorizedResponse();
+      }
+      return shuntToSandbox(
+        request,
+        sanitizedHeaders,
+        effectiveEnv,
+        "missing_authorization",
+        incomingUrl,
+        ctx,
+        effectiveMode
+      );
+    }
+
+    const failureReason = providedToken || hasAccessJwt ? "invalid_bearer_token" : "malformed_authorization";
     if (isLurePath) {
-      return shuntToSandbox(request, sanitizedHeaders, effectiveEnv, failureReason, incomingUrl);
+      return shuntToSandbox(
+        request,
+        sanitizedHeaders,
+        effectiveEnv,
+        failureReason,
+        incomingUrl,
+        ctx,
+        effectiveMode
+      );
     }
     if (auth401OnExpired || isAuth401Path) {
       return buildUnauthorizedResponse();
     }
-    return shuntToSandbox(request, sanitizedHeaders, effectiveEnv, failureReason, incomingUrl);
+    return shuntToSandbox(
+      request,
+      sanitizedHeaders,
+      effectiveEnv,
+      failureReason,
+      incomingUrl,
+      ctx,
+      effectiveMode
+    );
   }
 );
 

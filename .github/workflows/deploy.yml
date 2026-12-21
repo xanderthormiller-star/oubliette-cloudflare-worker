@@ -19,7 +19,7 @@ jobs:
           node-version: "20"
 
       - name: Syntax check & unit tests
-        run: node --check worker.js && node --check scripts/preflight-check.mjs && npm test
+        run: node --check worker.js && node --check scripts/preflight-check.mjs && node --check scripts/generate-secrets.mjs && npm test
 
   deploy:
     needs: test
@@ -30,6 +30,6 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Deploy to Cloudflare Workers
-        uses: cloudflare/wrangler-action@v3
+        uses: cloudflare/wrangler-action@v4
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
