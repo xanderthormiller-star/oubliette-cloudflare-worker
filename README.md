@@ -8,6 +8,12 @@ All polymorphic deception, Recursive Gradient Poisoning (RGP), and bounded compu
 
 Edge Layer-0 / Layer-1 security router and silent shunt for Cloudflare Workers. Approved requests with valid Bearer credentials are forwarded to your production origin (`Layer-0-Production`). Unauthenticated probes, spoofed `X-Oubliette-*` headers, and lure-path hits receive an ordinary `200 OK` and are silently diverted to the Oubliette Layer-1 sandbox (`https://sandbox.getoubliette.com`), failing closed to an embedded polymorphic decoy if the sandbox is unreachable.
 
+## What's New in v1.4.0
+
+- **Zero Trust (Architecture 1) origin authentication**: Optional `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` secrets let the Worker authenticate to a Cloudflare Access-protected Layer-0 origin while keeping the public Worker endpoint open for Oubliette edge inspection.
+- **Preflight & CI verification**: Added `npm run preflight` (`scripts/preflight-check.mjs`) to verify Worker vs. origin Access posture before going live.
+- **Wrangler defaults**: Explicit `workers_dev = true` and documented Zero Trust Service Token secrets in `wrangler.toml`.
+
 ## Zero-Config Quickstart (Deploy & Go)
 
 Deploy immediately without configuring any secrets first. When `SISU_TENANT_KEY`, `OUBLIETTE_CURSOR_SECRET`, and `AUTHORIZED_TOKENS` are blank or unset, `worker.js` deterministically derives isolate-stable keys from the request hostname:
@@ -72,7 +78,36 @@ Variables in `wrangler.toml` (`[vars]`) and Wrangler secrets:
 | `AUTH_401_ON_EXPIRED` | Var | `"true"` | Return RFC 6750 `401 Unauthorized` on invalid/expired Bearer tokens for non-lure routes (`"false"` for silent `200 OK` shunt) |
 | `PASS_THROUGH_PATHS` | Var | `"/health,/ready,/.well-known,/auth/refresh,/login"` | Comma-separated segment-aware path prefixes routed directly to Layer 0 without requiring auth |
 
-Additional optional variables supported by `worker.js`: `OUBLIETTE_BEARER_TOKEN`, `AUTHORIZED_TOKEN`, `ORIGIN_URL`, `LURE_PATHS`, `AUTH_401_PATHS`, and `SANDBOX_TIMEOUT_MS`.
+Additional optional variables supported by `worker.js`: `OUBLIETTE_BEARER_TOKEN`, `AUTHORIZED_TOKEN`, `ORIGIN_URL`, `LURE_PATHS`, `AUTH_401_PATHS`, `SANDBOX_TIMEOUT_MS`, `CF_ACCESS_CLIENT_ID`, and `CF_ACCESS_CLIENT_SECRET`.
+
+## Zero Trust (Architecture 1)
+
+Putting an inbound Cloudflare Access login policy in front of the public Worker URL intercepts requests at the Cloudflare edge and returns `HTTP/2 302` (redirecting to your Access login domain) **before `worker.js` ever runs**. That blocks legitimate API clients, breaks `401` token refresh flows, and prevents Oubliette from inspecting or shunting unauthenticated agent traffic.
+
+**Architecture 1** keeps the public Worker free of Access login gates and moves Cloudflare Access to your Layer-0 origin, with the Worker authenticating to the origin via a Service Token:
+
+1. **Protect the Layer-0 origin, not the public Worker**: Place your Cloudflare Access application on the Layer-0 origin (`origin-internal.example.com`, a Cloudflare Tunnel, or a Workers VPC binding) while leaving the public Worker free of Access. If **Protect all Workers** is enabled in your account, set it to **Previews only** or add a bypass for this Worker.
+2. **Create a Service Token and Service Auth policy**: In the Cloudflare dashboard, go to **Zero Trust → Access controls → Service credentials → Service Tokens → Create Service Token**. Copy the generated Client ID and Client Secret, then attach a **Service Auth** policy (`Include` rule matching that Service Token or its Service Token Tag) to your origin Access application.
+3. **Store credentials in the Worker**:
+   ```bash
+   npx wrangler secret put CF_ACCESS_CLIENT_ID
+   npx wrangler secret put CF_ACCESS_CLIENT_SECRET
+   ```
+4. **Verify Worker vs. origin posture**:
+   ```bash
+   npm run preflight -- --url https://<WORKER_URL> --origin-url https://origin-internal.example.com
+   ```
+   You can also check directly with `curl -i -sS` (omit `-L` so redirects are visible):
+   ```bash
+   # Public Worker responds directly (no Access 302 login redirect)
+   curl -i -sS https://<WORKER_URL>/health
+
+   # Direct origin access is blocked by Access (302 login redirect, or 401/403 under strict mode)
+   curl -i -sS https://origin-internal.example.com/health
+   ```
+   Expect `HTTP/2 200` on the Worker and `302` or `401`/`403` on the origin.
+
+> **October 5, 2026 note:** Zero Trust organizations created on or after **October 5, 2026**—or existing organizations enabling **Strict service token authentication** under **Zero Trust → Access controls → Access settings → Manage service tokens**—return `401` or `403` rather than `302` for unauthorized origin requests, and only **Service Auth** policies can authorize those Service Token requests.
 
 ## Running Tests
 

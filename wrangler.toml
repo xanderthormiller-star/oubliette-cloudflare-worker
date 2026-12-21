@@ -5,6 +5,7 @@
 name = "oubliette-edge-shunt"
 main = "worker.js"
 compatibility_date = "2026-12-01"
+workers_dev = true
 
 # Optional: pin your Cloudflare account ID and custom route/domain for production
 # account_id = "<your-cloudflare-account-id>"
@@ -45,3 +46,7 @@ SANDBOX_TIMEOUT_MS = "4500"
 #   npx wrangler secret put AUTHORIZED_TOKENS
 #   npx wrangler secret put SISU_TENANT_KEY
 #   npx wrangler secret put OUBLIETTE_CURSOR_SECRET
+#
+# Optional Zero Trust (Architecture 1) origin Service Token secrets (DO NOT commit plaintext secrets):
+#   npx wrangler secret put CF_ACCESS_CLIENT_ID
+#   npx wrangler secret put CF_ACCESS_CLIENT_SECRET

@@ -31,6 +31,8 @@ const PRODUCTION_LAYER_VALUE = "Layer-0-Production";
 const TENANT_KEY_HEADER = "X-SiSu-Tenant-Key";
 const TENANT_KEY_AUTO_SYMBOL = Symbol("oublietteAutoTenantKey");
 const _loggedAutoHosts = new Set();
+const _loggedIncompleteAccess = (globalThis.__oublietteLoggedIncompleteAccess ??= new Set());
+const _loggedOriginAccessRejected = (globalThis.__oublietteLoggedOriginAccessRejected ??= new Set());
 const PLUGIN_HEADER = "X-SiSu-Plugin";
 const PLUGIN_NAME = "cloudflare-worker";
 const DEFAULT_PASS_THROUGH_PATHS = "/health,/ready,/.well-known,/auth/refresh,/login";
@@ -1045,6 +1047,41 @@ async function sha256Hex(input) {
 }
 
 /**
+ * v1.4.0 Zero Trust (Architecture 1): Resolve optional Cloudflare Access service token
+ * credentials from env.CF_ACCESS_CLIENT_ID and env.CF_ACCESS_CLIENT_SECRET.
+ * Both secrets are strictly optional for Zero-Config evaluation; headers are only
+ * attached to Layer 0 ORIGIN_URL subrequests when both values are non-empty.
+ */
+export function getOriginAccessConfig(env) {
+  const cfAccessClientId =
+    typeof env?.CF_ACCESS_CLIENT_ID === "string" ? env.CF_ACCESS_CLIENT_ID.trim() : "";
+  const cfAccessClientSecret =
+    typeof env?.CF_ACCESS_CLIENT_SECRET === "string" ? env.CF_ACCESS_CLIENT_SECRET.trim() : "";
+  const hasOriginAccessAuth = Boolean(cfAccessClientId && cfAccessClientSecret);
+
+  if (Boolean(cfAccessClientId) !== Boolean(cfAccessClientSecret)) {
+    const missingKey = cfAccessClientId ? "CF_ACCESS_CLIENT_SECRET" : "CF_ACCESS_CLIENT_ID";
+    if (!_loggedIncompleteAccess.has(missingKey)) {
+      _loggedIncompleteAccess.add(missingKey);
+      console.warn(
+        JSON.stringify({
+          event: "oubliette_incomplete_origin_access_config",
+          missing_var: missingKey,
+          warning:
+            "Both CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET must be set to enable Cloudflare Access service token auth; omitting Access headers.",
+        })
+      );
+    }
+  }
+
+  return {
+    cfAccessClientId,
+    cfAccessClientSecret,
+    hasOriginAccessAuth,
+  };
+}
+
+/**
  * Resolve zero-config deterministic Oubliette keys from env or hostname seed.
  * Logs bootstrap telemetry once per isolate per hostname when auto-derived keys are active.
  */
@@ -1088,6 +1125,8 @@ export async function resolveOublietteKeys(env, requestUrl) {
     addNormalizedToken(authorizedTokens, part);
   }
 
+  const { hasOriginAccessAuth } = getOriginAccessConfig(env);
+
   if ((tenantWasAuto || tokenWasAuto) && !_loggedAutoHosts.has(hostSeed)) {
     _loggedAutoHosts.add(hostSeed);
     console.log(
@@ -1096,6 +1135,7 @@ export async function resolveOublietteKeys(env, requestUrl) {
         mode: "zero-config-bootstrap",
         sisu_tenant_key: tenantKey,
         authorized_token_preview: tokenWasAuto ? `${rawTokens.slice(0, 12)}...` : "configured",
+        origin_access_service_token: hasOriginAccessAuth,
         dashboard_url: `https://sandbox.getoubliette.com/dashboard?tenant=${tenantKey}`,
         warning:
           "Hostname-derived bootstrap token is active. Set private AUTHORIZED_TOKENS before protecting sensitive production APIs.",
@@ -1110,6 +1150,7 @@ export async function resolveOublietteKeys(env, requestUrl) {
     authorizedTokens,
     tenantWasAuto,
     tokenWasAuto,
+    originAccess: { hasOriginAccessAuth },
   };
 }
 
@@ -1170,6 +1211,8 @@ function mirrorProbeToSandbox(request, env, ctx, incomingUrl) {
   }
 
   const mirrorHeaders = new Headers();
+  mirrorHeaders.delete("cf-access-client-id");
+  mirrorHeaders.delete("cf-access-client-secret");
   mirrorHeaders.set("X-Forwarded-Host", incomingUrl.host);
   mirrorHeaders.set(PLUGIN_HEADER, PLUGIN_NAME);
   const tenantKey = resolveTenantKey(env, request.headers);
@@ -1215,6 +1258,8 @@ async function shuntToSandbox(request, sanitizedHeaders, env, shuntReason, incom
   const sandboxHeaders = new Headers(sanitizedHeaders);
   sandboxHeaders.delete("host");
   sandboxHeaders.delete("authorization");
+  sandboxHeaders.delete("cf-access-client-id");
+  sandboxHeaders.delete("cf-access-client-secret");
   sandboxHeaders.set("X-Forwarded-Host", extractEffectiveHost(incomingUrl, sanitizedHeaders));
   sandboxHeaders.set(PLUGIN_HEADER, PLUGIN_NAME);
   const tenantKey = resolveTenantKey(env, sanitizedHeaders);
@@ -1301,6 +1346,13 @@ async function forwardToLayer0(
         }
       }
 
+      const { cfAccessClientId, cfAccessClientSecret, hasOriginAccessAuth } =
+        getOriginAccessConfig(env);
+      if (hasOriginAccessAuth && targetOriginUrl.origin === base.origin) {
+        originFetchHeaders.set("CF-Access-Client-Id", cfAccessClientId);
+        originFetchHeaders.set("CF-Access-Client-Secret", cfAccessClientSecret);
+      }
+
       const timeoutMs = resolveTimeoutMs(env);
       const controller = new AbortController();
       const timerId = setTimeout(() => controller.abort(), timeoutMs);
@@ -1316,6 +1368,41 @@ async function forwardToLayer0(
           init.body = request.body;
         }
         const originResponse = await fetch(targetOriginUrl.toString(), init);
+
+        let isAccessRedirect = false;
+        if ([302, 303, 307, 308].includes(originResponse.status)) {
+          const locationHeader = originResponse.headers.get("Location");
+          if (locationHeader) {
+            try {
+              const locHostname = new URL(locationHeader, targetOriginUrl.origin).hostname
+                .toLowerCase()
+                .replace(/\.$/, "");
+              isAccessRedirect =
+                locHostname === "cloudflareaccess.com" ||
+                locHostname.endsWith(".cloudflareaccess.com");
+            } catch {
+              isAccessRedirect = false;
+            }
+          }
+        }
+        const isAccessRejectedStatus =
+          hasOriginAccessAuth &&
+          (originResponse.status === 401 || originResponse.status === 403);
+
+        if ((isAccessRedirect || isAccessRejectedStatus) && !_loggedOriginAccessRejected.has(base.origin)) {
+          _loggedOriginAccessRejected.add(base.origin);
+          console.warn(
+            JSON.stringify({
+              event: "oubliette_origin_access_rejected",
+              origin: base.origin,
+              status: originResponse.status,
+              has_service_token: hasOriginAccessAuth,
+              warning:
+                "Origin Cloudflare Access rejected or redirected the request. Verify CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET match a valid Service Auth policy (required under post-October 5, 2026 strict service token auth).",
+            })
+          );
+        }
+
         if (!isPassThrough && originResponse.status >= 500) {
           return buildFallbackTrapResponse(incomingUrl, sanitizedHeaders, env);
         }

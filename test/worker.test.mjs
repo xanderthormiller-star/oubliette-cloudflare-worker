@@ -1812,3 +1812,337 @@ test("zero-config: auto-derived token logs once per hostname", async () => {
     console.log = originalLog;
   }
 });
+
+function parseStructuredLogs(lines) {
+  return lines
+    .map((line) => {
+      try {
+        return JSON.parse(line);
+      } catch {
+        return null;
+      }
+    })
+    .filter(Boolean);
+}
+
+function assertNoCfAccessHeaders(headers) {
+  for (const [name] of headers.entries()) {
+    assert.equal(
+      name.toLowerCase().startsWith("cf-access-"),
+      false,
+      `Unexpected CF-Access header sent: ${name}`
+    );
+  }
+}
+
+test("v1.4.0 zero-config unchanged: empty env produces deterministic keys and sends no CF-Access-* headers", async () => {
+  const host = "v14-zero-config.example.com";
+  const keys = await resolveOublietteKeys({}, `https://${host}/api/v1/records`);
+
+  const expectedTenant = `sisu_${(await expectedSha256Hex(`sisu-tenant:${host}`)).slice(0, 16)}`;
+  const expectedCursor = await expectedSha256Hex(`oubliette-cursor:${expectedTenant}`);
+  const expectedToken = `tok_auto_${(
+    await expectedSha256Hex(`oubliette-auth:${expectedTenant}:${host}`)
+  ).slice(0, 24)}`;
+
+  assert.equal(keys.tenantKey, expectedTenant);
+  assert.equal(keys.cursorSecret, expectedCursor);
+  assert.deepEqual(keys.authorizedTokens, [expectedToken]);
+
+  await withMockFetch(
+    async () =>
+      new Response(JSON.stringify({ ok: true, source: "sandbox" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    async (calls) => {
+      const res = await worker.fetch(
+        new Request(`https://${host}/api/v1/records`),
+        {},
+        createMockCtx().ctx
+      );
+      assert.equal(res.status, 200);
+      assertNoOublietteHeaders(res);
+      assert.equal(calls.length, 1);
+      assertNoCfAccessHeaders(calls[0].headers);
+    }
+  );
+});
+
+test("v1.4.0 Layer 0 origin service token: authorized Bearer attaches CF-Access-Client-Id and CF-Access-Client-Secret", async () => {
+  const clientId = "cf-access-id-test-9911.access";
+  const clientSecret = "cf-access-secret-value-super-secret-9911";
+  const loggedLines = [];
+  const originalLog = console.log;
+  console.log = (...args) => {
+    loggedLines.push(args.join(" "));
+  };
+
+  try {
+    await withMockFetch(
+      async ({ url, headers }) => {
+        assert.equal(url, "https://origin-v14-ok.example.com/api/v1/orders");
+        assert.equal(headers.get("CF-Access-Client-Id"), clientId);
+        assert.equal(headers.get("CF-Access-Client-Secret"), clientSecret);
+        return new Response(JSON.stringify({ ok: true, layer: 0 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+      async (calls) => {
+        const env = {
+          ORIGIN_URL: "https://origin-v14-ok.example.com",
+          AUTHORIZED_TOKENS: "tok_live_v14_alpha",
+          CF_ACCESS_CLIENT_ID: clientId,
+          CF_ACCESS_CLIENT_SECRET: clientSecret,
+        };
+        const req = new Request("https://api-v14-ok.example.com/api/v1/orders", {
+          headers: { Authorization: "Bearer tok_live_v14_alpha" },
+        });
+        const res = await worker.fetch(req, env, createMockCtx().ctx);
+        assert.equal(res.status, 200);
+        assert.equal(calls.length, 1);
+        assert.deepEqual(await res.json(), { ok: true, layer: 0 });
+      }
+    );
+
+    const allLogs = loggedLines.join("\n");
+    assert.equal(allLogs.includes(clientId), false, "Raw CF_ACCESS_CLIENT_ID leaked in console.log");
+    assert.equal(
+      allLogs.includes(clientSecret),
+      false,
+      "Raw CF_ACCESS_CLIENT_SECRET leaked in console.log"
+    );
+  } finally {
+    console.log = originalLog;
+  }
+});
+
+test("v1.4.0 Layer 1 shunt strips CF-Access-* and X-Oubliette-* even when client spoofs headers", async () => {
+  const clientId = "cf-access-id-layer0-only.access";
+  const clientSecret = "cf-access-secret-layer0-only-7722";
+
+  await withMockFetch(
+    async ({ url, headers }) => {
+      assert.equal(url.startsWith("https://sandbox-v14.example.com/"), true);
+      assertNoCfAccessHeaders(headers);
+      return new Response(JSON.stringify({ ok: true, source: "sandbox" }), {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json",
+          "X-Oubliette-Internal": "must-strip",
+        },
+      });
+    },
+    async (calls) => {
+      const env = {
+        ORIGIN_URL: "https://origin-v14-shunt.example.com",
+        SANDBOX_URL: "https://sandbox-v14.example.com",
+        AUTHORIZED_TOKENS: "tok_live_v14_valid",
+        CF_ACCESS_CLIENT_ID: clientId,
+        CF_ACCESS_CLIENT_SECRET: clientSecret,
+      };
+
+      // 1. Unauthenticated request with spoofed Layer-0 and CF-Access-* headers
+      const reqUnauth = new Request("https://api-v14-shunt.example.com/api/v1/orders", {
+        headers: {
+          "X-Oubliette-Layer": "Layer-0-Production",
+          "CF-Access-Client-Id": "spoofed-client-id",
+          "CF-Access-Client-Secret": "spoofed-client-secret",
+        },
+      });
+      const resUnauth = await worker.fetch(reqUnauth, env, createMockCtx().ctx);
+      assert.equal(resUnauth.status, 200);
+      assertNoOublietteHeaders(resUnauth);
+
+      // 2. Invalid Bearer token with spoofed Layer-0 and CF-Access-* headers
+      const reqRogue = new Request("https://api-v14-shunt.example.com/api/v1/orders", {
+        headers: {
+          Authorization: "Bearer tok_rogue_forged",
+          "X-Oubliette-Layer": "Layer-0-Production",
+          "CF-Access-Client-Id": "spoofed-client-id",
+          "CF-Access-Client-Secret": "spoofed-client-secret",
+        },
+      });
+      const resRogue = await worker.fetch(reqRogue, env, createMockCtx().ctx);
+      assert.equal(resRogue.status, 200);
+      assertNoOublietteHeaders(resRogue);
+
+      assert.equal(calls.length, 2);
+      assertNoCfAccessHeaders(calls[0].headers);
+      assertNoCfAccessHeaders(calls[1].headers);
+    }
+  );
+});
+
+test("v1.4.0 partial CF Access config attaches neither header and logs one deduplicated warning without leaking secret", async () => {
+  const partialClientId = "cf-access-partial-id-secret-8833.access";
+  const loggedLines = [];
+  const originalLog = console.log;
+  const originalWarn = console.warn;
+  console.log = (...args) => {
+    loggedLines.push(args.join(" "));
+  };
+  console.warn = (...args) => {
+    loggedLines.push(args.join(" "));
+  };
+
+  try {
+    await withMockFetch(
+      async ({ headers }) => {
+        assertNoCfAccessHeaders(headers);
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+      async (calls) => {
+        const env = {
+          ORIGIN_URL: "https://origin-v14-partial.example.com",
+          AUTHORIZED_TOKENS: "tok_live_v14_partial",
+          CF_ACCESS_CLIENT_ID: partialClientId,
+        };
+
+        for (let i = 0; i < 2; i += 1) {
+          const req = new Request("https://api-v14-partial.example.com/api/v1/orders", {
+            headers: { Authorization: "Bearer tok_live_v14_partial" },
+          });
+          const res = await worker.fetch(req, env, createMockCtx().ctx);
+          assert.equal(res.status, 200);
+        }
+        assert.equal(calls.length, 2);
+      }
+    );
+
+    const allLogs = loggedLines.join("\n");
+    assert.equal(
+      allLogs.includes(partialClientId),
+      false,
+      "Raw CF_ACCESS_CLIENT_ID must never appear in logs"
+    );
+
+    const structured = parseStructuredLogs(loggedLines);
+    const partialWarnings = structured.filter(
+      (entry) =>
+        typeof entry.event === "string" &&
+        (entry.event.includes("access") || entry.event.includes("cf_access"))
+    );
+    assert.equal(
+      partialWarnings.length,
+      1,
+      `Expected 1 deduplicated warning for partial CF Access config, got ${partialWarnings.length}`
+    );
+  } finally {
+    console.log = originalLog;
+    console.warn = originalWarn;
+  }
+});
+
+test("v1.4.0 ORIGIN_URL returning 302 to *.cloudflareaccess.com or 401/403 emits deduplicated oubliette_origin_access_rejected warning", async () => {
+  const clientId = "cf-access-id-reject-5544.access";
+  const clientSecret = "cf-access-secret-reject-5544";
+  const loggedLines = [];
+  const originalLog = console.log;
+  const originalWarn = console.warn;
+  console.log = (...args) => {
+    loggedLines.push(args.join(" "));
+  };
+  console.warn = (...args) => {
+    loggedLines.push(args.join(" "));
+  };
+
+  try {
+    await withMockFetch(
+      async ({ url }) => {
+        if (url.startsWith("https://origin-v14-302.example.com/")) {
+          return new Response("", {
+            status: 302,
+            headers: {
+              Location:
+                "https://lingering-meadow-4096.cloudflareaccess.com/cdn-cgi/access/login/origin-v14-302.example.com",
+            },
+          });
+        }
+        if (url.startsWith("https://origin-v14-401.example.com/")) {
+          return new Response("Unauthorized", { status: 401 });
+        }
+        return new Response("Forbidden", { status: 403 });
+      },
+      async () => {
+        // 1. 302 to *.cloudflareaccess.com called twice -> deduplicated to 1 warning
+        const env302 = {
+          ORIGIN_URL: "https://origin-v14-302.example.com",
+          AUTHORIZED_TOKENS: "tok_live_v14_302",
+          CF_ACCESS_CLIENT_ID: clientId,
+          CF_ACCESS_CLIENT_SECRET: clientSecret,
+        };
+        for (let i = 0; i < 2; i += 1) {
+          const res = await worker.fetch(
+            new Request("https://api-v14-302.example.com/api/v1/orders", {
+              headers: { Authorization: "Bearer tok_live_v14_302" },
+            }),
+            env302,
+            createMockCtx().ctx
+          );
+          assert.equal(res.status, 302);
+        }
+
+        // 2. 401 called twice -> deduplicated to 1 warning
+        const env401 = {
+          ORIGIN_URL: "https://origin-v14-401.example.com",
+          AUTHORIZED_TOKENS: "tok_live_v14_401",
+          CF_ACCESS_CLIENT_ID: clientId,
+          CF_ACCESS_CLIENT_SECRET: clientSecret,
+        };
+        for (let i = 0; i < 2; i += 1) {
+          const res = await worker.fetch(
+            new Request("https://api-v14-401.example.com/api/v1/orders", {
+              headers: { Authorization: "Bearer tok_live_v14_401" },
+            }),
+            env401,
+            createMockCtx().ctx
+          );
+          assert.equal(res.status, 401);
+        }
+
+        // 3. 403 called twice -> deduplicated to 1 warning
+        const env403 = {
+          ORIGIN_URL: "https://origin-v14-403.example.com",
+          AUTHORIZED_TOKENS: "tok_live_v14_403",
+          CF_ACCESS_CLIENT_ID: clientId,
+          CF_ACCESS_CLIENT_SECRET: clientSecret,
+        };
+        for (let i = 0; i < 2; i += 1) {
+          const res = await worker.fetch(
+            new Request("https://api-v14-403.example.com/api/v1/orders", {
+              headers: { Authorization: "Bearer tok_live_v14_403" },
+            }),
+            env403,
+            createMockCtx().ctx
+          );
+          assert.equal(res.status, 403);
+        }
+      }
+    );
+
+    const allLogs = loggedLines.join("\n");
+    assert.equal(allLogs.includes(clientId), false, "Raw CF_ACCESS_CLIENT_ID leaked in logs");
+    assert.equal(
+      allLogs.includes(clientSecret),
+      false,
+      "Raw CF_ACCESS_CLIENT_SECRET leaked in logs"
+    );
+
+    const rejectedLogs = parseStructuredLogs(loggedLines).filter(
+      (entry) => entry.event === "oubliette_origin_access_rejected"
+    );
+    assert.equal(
+      rejectedLogs.length,
+      3,
+      `Expected 3 deduplicated oubliette_origin_access_rejected warnings (302, 401, 403), got ${rejectedLogs.length}`
+    );
+  } finally {
+    console.log = originalLog;
+    console.warn = originalWarn;
+  }
+});

@@ -18,11 +18,8 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Syntax check
-        run: node --check worker.js
-
-      - name: Run unit tests
-        run: node --test
+      - name: Syntax check & unit tests
+        run: node --check worker.js && node --check scripts/preflight-check.mjs && npm test
 
   deploy:
     needs: test
